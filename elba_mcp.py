@@ -5,7 +5,7 @@
 """MCP-сервер Контур.Эльбы: контрагенты, счета, акты, УПД, ссылки на документы, оплаты.
 
 Запуск как MCP (stdio):  uvx elba-mcp  или  uv run --script elba_mcp.py
-Запуск разово из шелла:   elba-mcp call <инструмент> [args.json]
+Запуск разово из шелла:   elba-mcp list  |  elba-mcp call <инструмент> [args.json | '{...}' | -]
 
 Ключ — ELBA_API_KEY из окружения или из .env рядом со скриптом (при запуске скриптом).
 Организация — ELBA_ORG_ID, иначе единственная доступная по ключу.
@@ -14,15 +14,18 @@
 
 import functools
 import json
+import math
 import os
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
 
 try:
     import fcntl
@@ -32,12 +35,31 @@ except ImportError:  # Windows
     import msvcrt
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
-__version__ = "0.1.1"  # единственное место версии: pyproject.toml читает её отсюда
+__version__ = "0.1.2"  # единственное место версии: pyproject.toml читает её отсюда
 
 BASE = "https://elba-api.kontur.ru/v1"
 HERE = Path(__file__).resolve().parent
 DUP_DAYS = 7  # тот же клиент и та же сумма за неделю — почти наверняка повтор, а не новый счёт
+
+NdsRate = Literal["withoutNds", "nds0", "nds5", "nds7", "nds10", "nds20", "nds22"]
+ProductType = Literal["service", "product"]
+BillStatus = Literal["notPaid", "paid", "partiallyPaid", "rejected", "overdue"]
+
+
+class BillItem(TypedDict):
+    __pydantic_config__ = {"extra": "forbid"}  # noqa: RUF012
+    name: str
+    price: float
+    quantity: NotRequired[float]
+    unit: NotRequired[str]
+    nds_rate: NotRequired[NdsRate]
+
+
+class UpdItem(BillItem):
+    __pydantic_config__ = {"extra": "forbid"}  # noqa: RUF012
+    type: NotRequired[ProductType]
 
 
 class ElbaError(Exception):
@@ -122,35 +144,85 @@ def _bank_account(org: str, given: str | None) -> str | None:
     return opened[0]["id"] if opened else None
 
 
-def _items(items: list[dict], nds_rate: str | None, upd: bool = False) -> list[dict]:
-    """nds_rate — ставка по умолчанию для документа с НДС, None — документ без НДС."""
+_BILL_ITEM_KEYS = {"name", "price", "quantity", "unit", "nds_rate"}
+_UPD_ITEM_KEYS = _BILL_ITEM_KEYS | {"type"}
+
+
+def _valid_rate(rate: object, label: str) -> str:
+    if not isinstance(rate, str) or not rate.strip():
+        raise ElbaError(f"{label}: nds_rate должна быть непустой строкой (например nds5, nds20, nds22)")
+    return rate.strip()
+
+
+def _items(items: list[dict], with_nds: bool = False, nds_rate: str | None = None, upd: bool = False) -> list[dict]:
+    """Валидация и преобразование позиций для счёта, акта и УПД.
+    При with_nds=True ставка обязательна (общая nds_rate или у каждой позиции) — сама не подставляется."""
+    if not items:
+        raise ElbaError("нужна хотя бы одна позиция в items")
+    common_rate = _valid_rate(nds_rate, "документ") if nds_rate is not None else None
+    if not with_nds and common_rate and common_rate != "withoutNds":
+        raise ElbaError("nds_rate указана при with_nds=false — включите with_nds=true или уберите nds_rate")
+    allowed = _UPD_ITEM_KEYS if upd else _BILL_ITEM_KEYS
     out = []
     for i, it in enumerate(items, 1):
-        if not it.get("name") or it.get("price") is None:
-            raise ElbaError(f"позиция {i}: нужны name и price")
+        if not isinstance(it, dict):
+            raise ElbaError(f"позиция {i}: ожидается объект с полями name и price")
+        unknown = set(it) - allowed
+        if unknown:
+            raise ElbaError(f"позиция {i}: неизвестные поля {', '.join(sorted(unknown))}")
+        name = it.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ElbaError(f"позиция {i}: нужно непустое name")
+        price = it.get("price")
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+            raise ElbaError(f"позиция {i}: price должна быть конечным числом больше 0")
+        qty = it.get("quantity", 1)
+        if isinstance(qty, bool) or not isinstance(qty, (int, float)) or not math.isfinite(qty) or qty <= 0:
+            raise ElbaError(f"позиция {i}: quantity должно быть конечным числом больше 0")
+        unit = "усл." if it.get("unit") is None else it["unit"]
+        if not isinstance(unit, str) or not unit.strip():
+            raise ElbaError(f"позиция {i}: unit должна быть непустой строкой")
+        item_rate = _valid_rate(it["nds_rate"], f"позиция {i}") if "nds_rate" in it and it["nds_rate"] is not None else None
+        if not with_nds and item_rate and item_rate != "withoutNds":
+            raise ElbaError(f"позиция {i}: nds_rate указана при with_nds=false — включите with_nds=true или уберите nds_rate")
         row = {
-            "productName": it["name"],
-            "unitName": it.get("unit", "усл."),
-            "quantity": it.get("quantity", 1),
-            "price": it["price"],
+            "productName": name,
+            "unitName": unit,
+            "quantity": qty,
+            "price": price,
         }
-        if nds_rate:
-            row["ndsRate"] = it.get("nds_rate", nds_rate)
+        if with_nds:
+            rate = item_rate if item_rate is not None else common_rate
+            if rate is None:
+                raise ElbaError(f"позиция {i}: для документа с НДС укажите nds_rate (общий или у позиции)")
+            row["ndsRate"] = rate
         if upd:
-            row["productType"] = it.get("type", "service")
+            ptype = it.get("type", "service")
+            if ptype not in ("service", "product"):
+                raise ElbaError(f"позиция {i}: type должен быть 'service' или 'product'")
+            row["productType"] = ptype
         out.append(row)
     return out
 
 
+def _ensure_state_dir() -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            STATE.chmod(0o700)
+        except OSError:
+            pass
+
+
 @contextmanager
-def _locked(name: str):
+def _locked(name: str, shared: bool = False):
     """Блокировка между процессами: сервер запущен в каждой сессии Claude, и работают они параллельно."""
     if not fcntl and not msvcrt:  # без блокировки две сессии создадут два одинаковых документа — лучше отказ
         raise ElbaError("нет ни fcntl, ни msvcrt: журнал и защита от дублей без блокировки не поддерживаются")
-    STATE.mkdir(parents=True, exist_ok=True)
+    _ensure_state_dir()
     with open(STATE / name, "a+") as lock:
         if fcntl:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             yield
             return
         _win_lock(lock)
@@ -181,19 +253,32 @@ def _exclusive():
     return _locked("operation.lock")
 
 
+def _write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    raw = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+    if os.name == "posix":
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        os.chmod(tmp, 0o600)
+    else:
+        tmp.write_bytes(raw)
+    os.replace(tmp, path)
+
+
 @contextmanager
-def _journal():
-    """Журнал счетов организации. Ведётся здесь, потому что API Эльбы не отдаёт список счетов — только по id."""
+def _journal(write: bool = True):
+    """Журнал счетов организации. Ведётся здесь, потому что API Эльбы не отдаёт список счетов — только по id.
+    write=False — только чтение под разделяемой блокировкой без перезаписи файла."""
     path = STATE / f"journal-{_org()}.json"
-    with _locked("journal.lock"):
+    with _locked("journal.lock", shared=not write):
         # кодировка явно: на Windows по умолчанию cp1252, и русское имя клиента уронило бы запись
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         data.setdefault("bills", {})
         data.setdefault("news_offset", None)
         yield data
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, path)
+        if write:
+            _write_json(path, data)
 
 
 def _contractor_name(contractor_id: str | None) -> str | None:
@@ -212,33 +297,99 @@ def _total(bill: dict) -> float | None:
     return sum(sums) if sums and None not in sums else None
 
 
+def _apply_bill_entry(j: dict, bill: dict, cname: str | None = None,
+                      project: str | None = None, extra: dict | None = None) -> dict:
+    """Обновить одну запись счёта в уже открытом журнале (без сетевых вызовов под блокировкой)."""
+    fields = {k: bill.get(k) for k in ("number", "contractorId", "status")}
+    fields["date"] = (bill.get("date") or "")[:10] or None
+    fields["project"] = project
+    if extra:
+        fields.update(extra)
+    entry = j["bills"].setdefault(bill["id"], {})
+    cid = fields["contractorId"]
+    if cid and (cid != entry.get("contractorId") or "contractor" not in entry):
+        entry.pop("contractor", None)  # имя прежнего клиента хуже, чем никакого
+        if cname:
+            fields["contractor"] = cname
+    entry.update({k: v for k, v in fields.items() if v is not None})
+    if "warehouseItems" in bill:
+        entry["total"] = _total(bill)
+        rows = bill["warehouseItems"] or []
+        # requested — цена × количество, как при создании: по нему ловятся дубли
+        if rows and all(r.get("price") is not None and r.get("quantity") is not None for r in rows):
+            entry["requested"] = round(sum(float(r["price"]) * float(r["quantity"]) for r in rows), 2)
+        else:
+            entry.pop("requested", None)
+    return {"id": bill["id"], **entry}
+
+
 def _track(bill: dict, project: str | None = None, **extra) -> dict:
     """Записать или обновить счёт в журнале. Пустые поля не затирают известное — кроме сумм:
     у перечитанного счёта (с позициями) они всегда свежие, даже неизвестные."""
-    fields = {k: bill.get(k) for k in ("number", "contractorId", "status")}
-    fields["date"] = (bill.get("date") or "")[:10] or None
-    fields.update(project=project, **extra)
+    cid = bill.get("contractorId")
+    cname = None
+    if cid:
+        with _journal(write=False) as j:
+            cur = j["bills"].get(bill["id"])
+        if cur is None or cid != cur.get("contractorId") or "contractor" not in cur:
+            cname = _contractor_name(cid)  # сетевой запрос — строго вне journal.lock
     with _journal() as j:
-        entry = j["bills"].setdefault(bill["id"], {})
-        cid = fields["contractorId"]
-        if cid and (cid != entry.get("contractorId") or "contractor" not in entry):
-            entry.pop("contractor", None)  # имя прежнего клиента хуже, чем никакого
-            fields["contractor"] = _contractor_name(cid)
-        entry.update({k: v for k, v in fields.items() if v is not None})
-        if "warehouseItems" in bill:
-            entry["total"] = _total(bill)
-            rows = bill["warehouseItems"] or []
-            # requested — цена × количество, как при создании: по нему ловятся дубли
-            if rows and all(r.get("price") is not None and r.get("quantity") is not None for r in rows):
-                entry["requested"] = round(sum(float(r["price"]) * float(r["quantity"]) for r in rows), 2)
-            else:
-                entry.pop("requested", None)
-        return {"id": bill["id"], **entry}
+        return _apply_bill_entry(j, bill, cname=cname, project=project, extra=extra)
 
 
 def _tracked(bill_id: str) -> dict | None:
-    with _journal() as j:
-        return j["bills"].get(bill_id)
+    with _journal(write=False) as j:
+        entry = j["bills"].get(bill_id)
+        return dict(entry) if entry is not None else None
+
+
+def _fetch_bill(bill_id: str) -> dict:
+    bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}")[1]
+    bill["total"] = _total(bill)
+    if bill["total"] is None:
+        bill["totalWarning"] = "Эльба не вернула суммы позиций — итог неизвестен, сверьте счёт по ссылке"
+    return bill
+
+
+def _refresh_bills(ids: list[str], existing: dict[str, dict]) -> tuple[dict[str, dict], list[dict]]:
+    """Параллельно перечитать пачку счетов и обновить журнал одной записью (без сети под блокировкой)."""
+    if not ids:
+        return {}, []
+    fresh, errors = {}, []
+    if len(ids) == 1:
+        try:
+            fresh[ids[0]] = _fetch_bill(ids[0])
+        except ElbaError as e:
+            errors.append({"id": ids[0], "error": str(e)})
+    else:
+        def fetch(bid: str):
+            try:
+                return bid, _fetch_bill(bid), None
+            except ElbaError as e:
+                return bid, None, str(e)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(ids))) as pool:
+            for bid, bill, err in pool.map(fetch, ids):
+                if err is not None:
+                    errors.append({"id": bid, "error": err})
+                else:
+                    fresh[bid] = bill
+    if fresh:
+        need_cids = {
+            b["contractorId"] for bid, b in fresh.items()
+            if b.get("contractorId")
+            and (b["contractorId"] != existing.get(bid, {}).get("contractorId")
+                 or "contractor" not in existing.get(bid, {}))
+        }
+        cnames = {cid: _contractor_name(cid) for cid in need_cids}
+        try:
+            with _journal() as j:
+                for bid, bill in fresh.items():
+                    if bid in j["bills"]:
+                        _apply_bill_entry(j, bill, cname=cnames.get(bill.get("contractorId")))
+        except Exception:
+            pass  # журнал — вспомогательный: его сбой не должен скрыть свежие счета
+    return fresh, errors
 
 
 def _news(org: str, offset: int) -> list[dict]:
@@ -253,9 +404,35 @@ def _news(org: str, offset: int) -> list[dict]:
 
 
 def _latest_payments(org: str) -> dict:
-    """Последняя новость об оплате по каждому счёту — его текущая оплаченная сумма."""
-    return {n["newsContent"]["billId"]: n["newsContent"]
-            for n in _news(org, 0) if n.get("newsType") == "billPaymentNews"}
+    """Последняя новость об оплате по каждому счёту — его текущая оплаченная сумма.
+    Инкрементально кэшируется в журнале (payments_offset), чтобы не выкачивать всю ленту с 0 каждый раз."""
+    cached, start_offset = {}, 0
+    try:
+        with _journal(write=False) as j:
+            if isinstance(j.get("payments"), dict) and isinstance(j.get("payments_offset"), int):
+                cached = dict(j["payments"])
+                start_offset = j["payments_offset"]
+    except Exception:
+        pass
+    news = _news(org, start_offset)
+    if not news:
+        return cached
+    updates = {n["newsContent"]["billId"]: n["newsContent"]
+               for n in news if n.get("newsType") == "billPaymentNews"}
+    cached.update(updates)
+    new_offset = news[-1]["id"] + 1
+    try:
+        with _journal() as j:
+            cur_offset = j.get("payments_offset") if isinstance(j.get("payments_offset"), int) else 0
+            # пишем только при монотонном росте, когда наш срез перекрывает cur_offset целиком
+            if start_offset <= cur_offset < new_offset:
+                saved = j.get("payments") if isinstance(j.get("payments"), dict) else {}
+                saved.update(updates)
+                j["payments"] = saved
+                j["payments_offset"] = new_offset
+    except Exception:
+        pass
+    return cached
 
 
 def _paid(entry: dict, latest: dict) -> float | None:
@@ -284,10 +461,21 @@ def _sum(values: list) -> float | None:
     return round(sum(values), 2) if all(v is not None for v in values) else None
 
 
-mcp = MCPServer("elba", version=__version__)
+_INSTRUCTIONS = (
+    "Контур.Эльба: через сервер выставляются настоящие финансовые документы клиентам.\n"
+    "- Перед elba_create_contractor проверьте клиента по ИНН (elba_find_contractor); реквизиты по ИНН — elba_lookup_inn.\n"
+    "- До создания счёта, акта или УПД покажите пользователю клиента, позиции, сумму, НДС, дату и шаблон и дождитесь подтверждения.\n"
+    "- При with_nds=true всегда явно указывайте nds_rate (общий или у каждой позиции).\n"
+    "- Письма клиентам со ссылками создавайте только черновиками — не отправляйте сами."
+)
+_READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
+_UPDATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
+_CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
+
+mcp = MCPServer("elba", version=__version__, instructions=_INSTRUCTIONS)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def elba_organizations() -> dict:
     """Организации, доступные по ключу, и их банковские счета."""
     _, res = _request("GET", "/organizations", query={"offset": 0, "limit": 100})
@@ -297,14 +485,14 @@ def elba_organizations() -> dict:
     return res
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def elba_templates() -> list[dict]:
     """Шаблоны документов (счета, акты, договоры) — id для template_id в elba_create_bill и elba_create_act."""
     _, res = _request("GET", f"/organizations/{_org()}/document-templates", query={"offset": 0, "limit": 100})
     return res["documentTemplates"]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def elba_find_contractor(inn: str | None = None, name: str | None = None, kpp: str | None = None) -> list[dict]:
     """Найти контрагента в Эльбе по ИНН (надёжнее) и/или названию."""
     flt = {k: v for k, v in {"inn": inn, "name": name, "kpp": kpp}.items() if v}
@@ -316,13 +504,13 @@ def elba_find_contractor(inn: str | None = None, name: str | None = None, kpp: s
     return res["contractors"]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def elba_get_contractor(contractor_id: str) -> dict:
     """Карточка контрагента с контактами."""
     return _request("GET", f"/organizations/{_org()}/contractors/{contractor_id}")[1]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_CREATE)
 def elba_create_contractor(
     name: str,
     inn: str | None = None,
@@ -333,8 +521,12 @@ def elba_create_contractor(
     contact_name: str | None = None,
     contact_email: str | None = None,
     contact_phone: str | None = None,
+    allow_duplicate: bool = False,
 ) -> dict:
-    """Создать контрагента. Перед созданием проверьте elba_find_contractor по ИНН, чтобы не завести дубль."""
+    """Создать контрагента. Если указан inn, проверяет дубль в Эльбе (по ИНН и КПП, если задан);
+    allow_duplicate=true — создать всё равно."""
+    inn = (inn or "").strip() or None
+    kpp = (kpp or "").strip() or None
     body = {"name": name, "inn": inn, "kpp": kpp, "shortName": short_name, "address": address, "ogrn": ogrn}
     if contact_name or contact_email or contact_phone:
         body["contacts"] = [{
@@ -342,17 +534,32 @@ def elba_create_contractor(
             "phone": contact_phone,
             "emails": [contact_email] if contact_email else [],
         }]
-    return _request("POST", f"/organizations/{_org()}/contractors", {k: v for k, v in body.items() if v is not None})[1]
+    payload = {k: v for k, v in body.items() if v is not None}
+    with _exclusive():
+        if inn and not allow_duplicate:
+            found = elba_find_contractor(inn=inn)
+            dups = [
+                {"id": c.get("id"), "name": c.get("shortName") or c.get("name"),
+                 "inn": c.get("inn"), "kpp": c.get("kpp")}
+                for c in found
+                if (c.get("inn") or "").strip() == inn
+                and (not kpp or not (c.get("kpp") or "").strip() or (c.get("kpp") or "").strip() == kpp)
+            ]
+            if dups:
+                raise ElbaError(f"контрагент с ИНН {inn} уже есть в Эльбе: {dups}. "
+                                "Если нужен дубль — allow_duplicate=true")
+        return _request("POST", f"/organizations/{_org()}/contractors", payload)[1]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_CREATE)
 def elba_create_bill(
     contractor_id: str,
-    items: list[dict],
+    items: list[BillItem],
     bill_date: str | None = None,
     number: str | None = None,
     comment: str | None = None,
     with_nds: bool = False,
+    nds_rate: NdsRate | None = None,
     bank_account_id: str | None = None,
     template_id: str | None = None,
     project: str | None = None,
@@ -361,7 +568,9 @@ def elba_create_bill(
     """Выставить счёт клиенту.
 
     items — список {"name": "Название услуги", "price": 10000, "quantity": 1, "unit": "усл."};
-    quantity и unit необязательны (1 и «усл.»), при with_nds можно задать "nds_rate" (nds22 по умолчанию).
+    quantity и unit необязательны (1 и «усл.»).
+    with_nds — счёт с НДС; при with_nds=true укажите общий nds_rate (withoutNds, nds0, nds5, nds7, nds10,
+    nds20, nds22) или "nds_rate" у каждой позиции — ставка сама не подставляется.
     bill_date — ГГГГ-ММ-ДД, по умолчанию сегодня; number — по умолчанию следующий номер Эльбы.
     template_id — шаблон из elba_templates; сверьте его текст: шаблон-оферта может описывать не тот договор.
     bank_account_id — по умолчанию единственный открытый счёт организации; при нескольких открытых обязателен.
@@ -371,18 +580,18 @@ def elba_create_bill(
     Возвращает счёт с номером, суммой и статусом.
     """
     with _exclusive():
-        return _create_bill(contractor_id, items, bill_date, number, comment, with_nds,
+        return _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds_rate,
                             bank_account_id, template_id, project, allow_duplicate)
 
 
-def _create_bill(contractor_id, items, bill_date, number, comment, with_nds,
+def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds_rate,
                  bank_account_id, template_id, project, allow_duplicate) -> dict:
     org = _org()
     bill_date = bill_date or date.today().isoformat()
-    rows = _items(items, "nds22" if with_nds else None)
+    rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
     requested = round(sum(float(r["price"]) * float(r["quantity"]) for r in rows), 2)
     if not allow_duplicate:
-        with _journal() as j:
+        with _journal(write=False) as j:
             dups = [
                 {"id": bid, **e} for bid, e in j["bills"].items()
                 if e.get("contractorId") == contractor_id
@@ -416,14 +625,11 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds,
     return out
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def elba_get_bill(bill_id: str) -> dict:
     """Счёт по id: номер, позиции, сумма и статус оплаты (notPaid, paid, partiallyPaid, rejected, overdue).
     total — null, если Эльба не вернула сумму хотя бы одной позиции. Счёт из журнала обновляется в журнале."""
-    bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}")[1]
-    bill["total"] = _total(bill)
-    if bill["total"] is None:
-        bill["totalWarning"] = "Эльба не вернула суммы позиций — итог неизвестен, сверьте счёт по ссылке"
+    bill = _fetch_bill(bill_id)
     try:
         if _tracked(bill_id) is not None:
             _track(bill)
@@ -432,30 +638,27 @@ def elba_get_bill(bill_id: str) -> dict:
     return bill
 
 
-@mcp.tool()
+@mcp.tool(annotations=_UPDATE)
 def elba_track_bill(bill_id: str, project: str | None = None) -> dict:
-    """Добавить в журнал счёт, выставленный не через этот сервер (в Эльбе вручную или до появления журнала)."""
-    return _track(elba_get_bill(bill_id), project)
+    """Добавить в журнал счёт, выставленный не через этот сервер (в Эльбе вручную или до появления журнала).
+    Этим же инструментом можно обновить project у уже отслеживаемого счёта."""
+    return _track(_fetch_bill(bill_id), project)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def elba_unpaid(recheck_all: bool = False) -> dict:
     """Неоплаченные счета из журнала со статусом из Эльбы и оплаченной частью из ленты оплат.
     Оплаченные и отменённые перечитываются, если лента расходится с журналом; recheck_all=true — все.
     Возвращает счета (номер, клиент, проект, сумма, оплачено, дней с даты счёта, ссылка) и общий долг;
     debt — null, если хоть одна сумма неизвестна или счёт не перечитался."""
     latest = _latest_payments(_org())
-    with _journal() as j:
-        ids = [bid for bid, e in j["bills"].items()
-               if recheck_all or e.get("status") not in ("paid", "rejected")
-               or (bid in latest and latest[bid]["billStatus"] != e.get("status"))]
-    errors, fresh = [], {}
-    for bid in ids:
-        try:
-            fresh[bid] = elba_get_bill(bid)
-        except ElbaError as e:
-            errors.append({"id": bid, "error": str(e)})
-    with _journal() as j:
+    with _journal(write=False) as j:
+        existing = {bid: dict(e) for bid, e in j["bills"].items()}
+    ids = [bid for bid, e in existing.items()
+           if recheck_all or e.get("status") not in ("paid", "rejected")
+           or (bid in latest and latest[bid]["billStatus"] != e.get("status"))]
+    fresh, errors = _refresh_bills(ids, existing)
+    with _journal(write=False) as j:
         entries = {bid: dict(j["bills"][bid]) for bid in ids if bid in j["bills"]}
     rows = []
     for bid, e in entries.items():
@@ -476,36 +679,44 @@ def elba_unpaid(recheck_all: bool = False) -> dict:
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def elba_report(
     project: str | None = None,
     contractor_id: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    number: str | None = None,
+    status: BillStatus | None = None,
 ) -> dict:
     """Сводка по журналу счетов: сколько выставлено, оплачено и не оплачено, сколько счетов закрыто актом или УПД —
     всего и по проектам, плюс список счетов (по нему же счёт находят по номеру).
-    Фильтры: project, contractor_id, date_from и date_to (ГГГГ-ММ-ДД, по дате счёта). Отменённые не считаются.
+    Фильтры: project, contractor_id, date_from, date_to (ГГГГ-ММ-ДД, по дате счёта), number (номер счёта),
+    status (notPaid, paid, partiallyPaid, rejected, overdue; без status отменённые не считаются).
     Статусы — из журнала; счета, у которых лента оплат с журналом расходится, перечитываются из Эльбы.
     Оплаченная часть — из ленты. Суммы null, если какую-то узнать не удалось; errors — счета, что не перечитались.
     byProject — список, project null — счета без проекта."""
     latest = _latest_payments(_org())
-    with _journal() as j:
+    with _journal(write=False) as j:
+        existing = {bid: dict(e) for bid, e in j["bills"].items()}
+    stale_ids = [
+        bid for bid, e in existing.items()
+        if (p := latest.get(bid)) and (p["billStatus"] != e.get("status") or p["billSum"] != e.get("total"))
+    ]
+    fresh, errors = _refresh_bills(stale_ids, existing)
+    err_ids = {e["id"] for e in errors}
+    with _journal(write=False) as j:
         rows = [{"id": bid, **e} for bid, e in j["bills"].items()]
-    errors = []
     for r in rows:
-        p = latest.get(r["id"])
-        # оплату провели или отвязали, счёт изменили после записи в журнал
-        if p and (p["billStatus"] != r.get("status") or p["billSum"] != r.get("total")):
-            try:
-                _merge_fresh(r, elba_get_bill(r["id"]))
-            except ElbaError as e:
-                errors.append({"id": r["id"], "error": str(e)})
-                r["stale"] = True
+        if r["id"] in fresh:
+            _merge_fresh(r, fresh[r["id"]])
+        elif r["id"] in err_ids:
+            r["stale"] = True
+    num = str(number).strip() if number is not None else None
     rows = [r for r in rows
-            if (r.get("stale") or r.get("status") != "rejected")  # неперечитанный «отменён» мог ожить
+            if (r.get("stale") or (r.get("status") != "rejected" if status is None else r.get("status") == status))
             and (project is None or r.get("project") == project)
             and (contractor_id is None or r.get("contractorId") == contractor_id)
+            and (num is None or str(r.get("number") or "") == num)
             and (not date_from or (r.get("date") or "") >= date_from)
             and (not date_to or (r.get("date") or "9999") <= date_to)]
     for r in rows:
@@ -527,18 +738,18 @@ def elba_report(
     }
 
 
-@mcp.tool()
+@mcp.tool(annotations=_CREATE)
 def elba_payment_news() -> dict:
     """Оплаты по счетам с прошлой проверки (лента новостей Эльбы): счёт, статус, сумма счёта и сколько пришло.
     Обновляет статусы в журнале. Первый вызов только ставит отметку в конец ленты — история не выводится."""
     org = _org()
     with _exclusive():
-        with _journal() as j:
+        with _journal(write=False) as j:
             start = j.get("news_offset")
             known = {bid: dict(e) for bid, e in j["bills"].items()}
         news = _news(org, start or 0)
         payments = [n["newsContent"] for n in news if n.get("newsType") == "billPaymentNews"]
-        out = []
+        out, cname_cache = [], {}
         for p in payments if start is not None else []:
             row = {"billId": p["billId"], "status": p["billStatus"], "sum": p["billSum"],
                    "paid": p["relatedPaymentsSum"]}
@@ -546,8 +757,11 @@ def elba_payment_news() -> dict:
             if entry is None:  # счёт не из журнала — номер и клиента берём из Эльбы
                 try:
                     bill = _request("GET", f"/organizations/{org}/bills/{p['billId']}")[1]
+                    cid = bill.get("contractorId")
+                    if cid and cid not in cname_cache:
+                        cname_cache[cid] = _contractor_name(cid)
                     entry = {"number": bill.get("number"), "date": (bill.get("date") or "")[:10],
-                             "contractor": _contractor_name(bill.get("contractorId")), "inJournal": False}
+                             "contractor": cname_cache.get(cid), "inJournal": False}
                 except Exception:  # без номера оплата всё равно выводится
                     entry = {"inJournal": False}
             row.update({k: entry[k] for k in ("number", "date", "contractor", "project", "inJournal") if k in entry})
@@ -565,23 +779,26 @@ def elba_payment_news() -> dict:
     return {"payments": out}
 
 
-@mcp.tool()
+@mcp.tool(annotations=_CREATE)
 def elba_create_act(
     contractor_id: str,
-    items: list[dict],
+    items: list[BillItem],
     act_date: str | None = None,
     number: str | None = None,
     reason_name: str | None = None,
     reason_number: str | None = None,
     reason_date: str | None = None,
     with_nds: bool = False,
+    nds_rate: NdsRate | None = None,
     bank_account_id: str | None = None,
     template_id: str | None = None,
 ) -> dict:
     """Создать акт выполненных работ. items — как в elba_create_bill.
+    При with_nds=true укажите общий nds_rate или "nds_rate" у каждой позиции — ставка сама не подставляется.
     Основание (например «Счёт», номер и дата счёта) — reason_name, reason_number, reason_date.
     bank_account_id — как в elba_create_bill. template_id — шаблон акта из elba_templates.
     Акт по выставленному счёту проще сделать elba_act_from_bill."""
+    rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
     org = _org()
     body = {
         "date": act_date or date.today().isoformat(),
@@ -593,7 +810,7 @@ def elba_create_act(
         "reasonName": reason_name,
         "reasonNumber": reason_number,
         "reasonDate": reason_date,
-        "warehouseItems": _items(items, "nds22" if with_nds else None),
+        "warehouseItems": rows,
     }
     return _request("POST", f"/organizations/{org}/acts", {k: v for k, v in body.items() if v is not None})[1]
 
@@ -638,7 +855,7 @@ def _post_from_bill(bill: dict, kind: str, path: str, body: dict) -> dict:
     return out
 
 
-@mcp.tool()
+@mcp.tool(annotations=_CREATE)
 def elba_act_from_bill(
     bill_id: str,
     act_date: str | None = None,
@@ -655,12 +872,12 @@ def elba_act_from_bill(
         return _post_from_bill(bill, "act", "acts", body)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_CREATE)
 def elba_create_upd(
     contractor_id: str,
-    items: list[dict],
+    items: list[UpdItem],
     with_nds: bool = False,
-    nds_rate: str | None = None,
+    nds_rate: NdsRate | None = None,
     upd_date: str | None = None,
     number: str | None = None,
     reason_name: str | None = None,
@@ -670,10 +887,9 @@ def elba_create_upd(
 ) -> dict:
     """Создать УПД. items — как в elba_create_bill, плюс "type": "service" (по умолчанию) или "product".
     with_nds — УПД со счётом-фактурой (статус 1), без — только передаточный документ (статус 2).
-    nds_rate — ставка при with_nds, обязательна: withoutNds, nds0, nds5, nds10, nds20, nds22
-    (у позиции можно переопределить "nds_rate"). УПД по выставленному счёту — elba_upd_from_bill."""
-    if with_nds and not nds_rate:
-        raise ElbaError("для УПД с НДС укажите nds_rate — ставка не подставляется сама")
+    nds_rate — ставка при with_nds (общая или у каждой позиции): withoutNds, nds0, nds5, nds7, nds10, nds20, nds22.
+    УПД по выставленному счёту — elba_upd_from_bill."""
+    rows = _items(items, with_nds=with_nds, nds_rate=nds_rate, upd=True)
     org = _org()
     body = {
         "date": upd_date or date.today().isoformat(),
@@ -684,18 +900,18 @@ def elba_create_upd(
         "reasonName": reason_name,
         "reasonNumber": reason_number,
         "reasonDate": reason_date,
-        "warehouseItems": _items(items, nds_rate if with_nds else None, upd=True),
+        "warehouseItems": rows,
     }
     path = f"/organizations/{org}/universal-transfer-documents"
     return _request("POST", path, {k: v for k, v in body.items() if v is not None})[1]
 
 
-@mcp.tool()
+@mcp.tool(annotations=_CREATE)
 def elba_upd_from_bill(
     bill_id: str,
     upd_date: str | None = None,
     number: str | None = None,
-    product_type: str = "service",
+    product_type: ProductType = "service",
     allow_duplicate: bool = False,
 ) -> dict:
     """УПД по выставленному счёту: позиции, клиент, банковский счёт и НДС берутся из счёта, основание — «Счёт № от».
@@ -710,11 +926,29 @@ def elba_upd_from_bill(
         return _post_from_bill(bill, "upd", "universal-transfer-documents", body)
 
 
-@mcp.tool()
+def _find_link_slot(bills: dict, document_id: str) -> tuple[str, str] | None:
+    """Найти запись журнала и префикс ключей ссылки для счёта (''), акта ('act') или УПД ('upd')."""
+    if document_id in bills:
+        return document_id, ""
+    for bid, e in bills.items():
+        if e.get("act") == document_id:
+            return bid, "act"
+        if e.get("upd") == document_id:
+            return bid, "upd"
+    return None
+
+
+def _link_keys(prefix: str) -> tuple[str, str, str]:
+    if not prefix:
+        return "link", "linkId", "linkPublished"
+    return f"{prefix}Link", f"{prefix}LinkId", f"{prefix}LinkPublished"
+
+
+@mcp.tool(annotations=_CREATE)
 def elba_document_link(document_id: str, with_signatures: bool = True, qr_payment: bool = True) -> dict:
-    """Публичная ссылка на счёт или акт — её отправляют клиенту, по ней документ открывается и скачивается в PDF.
+    """Публичная ссылка на счёт, акт или УПД — её отправляют клиенту, по ней документ открывается и скачивается в PDF.
     with_signatures — с печатью и подписью; qr_payment — оплата по QR (только для счетов).
-    Ссылка на счёт из журнала сохраняется в журнале."""
+    Ссылка на счёт (а также на созданные по нему акт или УПД) сохраняется в журнале."""
     body = {
         "documentId": document_id,
         "published": True,
@@ -723,10 +957,15 @@ def elba_document_link(document_id: str, with_signatures: bool = True, qr_paymen
     }
     res = _request("POST", f"/organizations/{_org()}/document-links", body)[1]
     try:
-        with _journal() as j:
-            entry = j["bills"].get(document_id)
-            if entry is not None and res.get("url"):
-                entry.update(link=res["url"], linkId=res.get("id"), linkPublished=True)
+        if res.get("url"):
+            with _journal(write=False) as j:
+                slot = _find_link_slot(j["bills"], document_id)
+            if slot is not None:
+                bid, prefix = slot
+                k_url, k_id, k_pub = _link_keys(prefix)
+                with _journal() as j:
+                    if bid in j["bills"]:
+                        j["bills"][bid].update({k_url: res["url"], k_id: res.get("id"), k_pub: True})
     except Exception:
         pass  # ссылка важнее журнала
     return res
@@ -740,7 +979,7 @@ def _link_id(url: str | None) -> str | None:
     return f"{tail[:8]}-{tail[8:12]}-{tail[12:16]}-{tail[16:20]}-{tail[20:]}"
 
 
-@mcp.tool()
+@mcp.tool(annotations=_UPDATE)
 def elba_link_publish(
     document_id: str | None = None,
     link_id: str | None = None,
@@ -750,29 +989,39 @@ def elba_link_publish(
 ) -> dict:
     """Снять публичную ссылку с публикации (published=false, по умолчанию) или вернуть её (published=true).
     Снимать, когда счёт отменён: иначе клиент откроет и оплатит его по старой ссылке.
-    link_id — из elba_document_link; для счёта из журнала достаточно document_id.
+    link_id — из elba_document_link; для счёта, акта или УПД из журнала достаточно document_id.
     API не отдаёт текущие настройки ссылки, поэтому with_signatures и qr_payment задаются заново."""
-    entry = _tracked(document_id) if document_id else None
-    link_id = link_id or (entry and (entry.get("linkId") or _link_id(entry.get("link"))))
+    slot, entry = None, None
+    if document_id:
+        with _journal(write=False) as j:
+            slot = _find_link_slot(j["bills"], document_id)
+            if slot:
+                entry = dict(j["bills"][slot[0]])
+    if not link_id and slot and entry:
+        k_url, k_id, _ = _link_keys(slot[1])
+        link_id = entry.get(k_id) or _link_id(entry.get(k_url))
     if not link_id:
         raise ElbaError("не знаю id ссылки: укажите link_id (его вернул elba_document_link)")
     body = {"isPublished": published, "withSignatures": with_signatures, "isQrCodeEnabled": qr_payment}
     _request("PUT", f"/organizations/{_org()}/document-links/{link_id}", body)
     out = {"linkId": link_id, "published": published}
-    if entry is not None:
+    if slot is not None:
+        bid, prefix = slot
+        _, k_id, k_pub = _link_keys(prefix)
         try:
             with _journal() as j:
-                j["bills"][document_id].update(linkId=link_id, linkPublished=published)
+                if bid in j["bills"]:
+                    j["bills"][bid].update({k_id: link_id, k_pub: published})
         except Exception as e:
             out["journalWarning"] = f"ссылка изменена, журнал — нет: {e}"
     return out
 
 
-@mcp.tool()
+@mcp.tool(annotations=_CREATE)
 def elba_repeat_bill(
     bill_id: str,
     bill_date: str | None = None,
-    items: list[dict] | None = None,
+    items: list[BillItem] | None = None,
     comment: str | None = None,
     number: str | None = None,
     allow_duplicate: bool = False,
@@ -782,18 +1031,18 @@ def elba_repeat_bill(
     в них может остаться прошлый месяц. bill_date — по умолчанию сегодня. Дубли ловятся как в elba_create_bill."""
     bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}")[1]
     src = bill.get("warehouseItems") or []
-    if items is not None and bill.get("withNDS") and any(not it.get("nds_rate") for it in items):
-        # иначе _items подставит nds22 вместо ставки образца
+    if items is not None and bill.get("withNDS") and any(it.get("nds_rate") is None for it in items):
+        # для позиций без nds_rate подставляем единую ставку образца
         rates = {i.get("ndsRate") for i in src}
         if len(rates) != 1 or None in rates:
             raise ElbaError("в образце ставки НДС разные или неизвестны — укажите nds_rate у каждой позиции")
         rate = rates.pop()
-        items = [{**it, "nds_rate": it.get("nds_rate") or rate} for it in items]
+        items = [{**it, "nds_rate": rate} if it.get("nds_rate") is None else it for it in items]
     if items is None:
         # скидки и цены с НДС внутри elba_create_bill не передаёт — копия разошлась бы с образцом по сумме
         if bill.get("withDiscount") or bill.get("sumsWithNds") or any(i.get("discount") for i in src):
             raise ElbaError("в счёте скидка или цены с НДС внутри — передайте items явно")
-        # неизвестное количество или ставка иначе молча станут 1 и nds22
+        # неизвестное количество иначе молча станет 1; при НДС обязательна ставка
         need = ("productName", "quantity", "price") + (("ndsRate",) if bill.get("withNDS") else ())
         if any(i.get(k) is None for i in src for k in need):
             raise ElbaError(f"Эльба вернула позиции без {', '.join(need)} — передайте items явно")
@@ -806,7 +1055,7 @@ def elba_repeat_bill(
     project = (_tracked(bill_id) or {}).get("project")
     with _exclusive():
         return _create_bill(bill.get("contractorId"), items, bill_date, number, comment, bool(bill.get("withNDS")),
-                            bill.get("bankAccountId"), bill.get("templateId"), project, allow_duplicate)
+                            None, bill.get("bankAccountId"), bill.get("templateId"), project, allow_duplicate)
 
 
 def _fns(req: urllib.request.Request) -> dict:
@@ -819,7 +1068,7 @@ def _fns(req: urllib.request.Request) -> dict:
         raise ElbaError(f"ФНС: {type(e).__name__} {e}") from None
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ)
 def elba_lookup_inn(inn: str) -> list[dict]:
     """Реквизиты организации или ИП по ИНН из ЕГРЮЛ/ЕГРИП ФНС (egrul.nalog.ru, без ключа):
     полное и краткое название, КПП, ОГРН, руководитель, дата регистрации, дата прекращения деятельности.
@@ -833,7 +1082,7 @@ def elba_lookup_inn(inn: str) -> list[dict]:
                                         data=urllib.parse.urlencode({"query": inn}).encode()))
     if first.get("captchaRequired") or not first.get("t"):
         raise ElbaError("ФНС просит капчу — повторите позже или возьмите реквизиты у клиента")
-    for attempt in range(5):  # результат готовится на стороне ФНС, обычно сразу
+    for _ in range(5):  # результат готовится на стороне ФНС, обычно сразу
         res = _fns(urllib.request.Request(f"https://egrul.nalog.ru/search-result/{first['t']}", headers=headers))
         if "rows" in res:
             break
@@ -867,7 +1116,7 @@ def elba_close_work(bill: str, document: str = "акт") -> str:
     """Акт или УПД по выставленному счёту и ссылка для клиента."""
     return f"""Закрой работы по счёту {bill} документом: {document}.
 
-1. Найди счёт: elba_report (поле bills) по номеру или id; нет в журнале — спроси id и добавь elba_track_bill.
+1. Найди счёт: elba_report(number=...) по номеру (или elba_get_bill по id); нет в журнале — спроси id и добавь elba_track_bill.
 2. elba_get_bill: не оплачен — предупреди об этом.
 3. До создания покажи клиента, позиции, сумму, основание (счёт № от) и дату документа (по умолчанию сегодня)
    и дождись подтверждения — всегда, даже если счёт оплачен.
@@ -889,14 +1138,44 @@ def elba_remind_debtors(min_days: int = 7) -> str:
 
 
 def _cli(argv: list[str]) -> None:
+    import asyncio
+    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+    usage = "использование: elba-mcp list | elba-mcp call <инструмент> [args.json | '{...}' | -]"
+    if argv[0] in ("-h", "--help", "help"):
+        print(usage)
+        return
+    if argv[0] == "list":
+        for name, t in tools.items():
+            desc = (t.description or "").splitlines()[0]
+            print(f"{name} — {desc}")
+        return
     if len(argv) < 2 or argv[0] != "call":
-        sys.exit("использование: elba-mcp call <инструмент> [args.json]")
-    fn = globals().get(argv[1])
-    if not callable(fn) or not argv[1].startswith("elba_"):
-        sys.exit(f"нет инструмента {argv[1]}")
-    args = json.loads(Path(argv[2]).read_text(encoding="utf-8")) if len(argv) > 2 else {}
+        sys.exit(usage)
+    name = argv[1]
+    fn = globals().get(name)
+    if name not in tools or not callable(fn):
+        sys.exit(f"нет инструмента {name} (список: elba-mcp list)")
+    if len(argv) > 3:
+        sys.exit(usage)
+    args = {}
+    if len(argv) == 3:
+        src = argv[2]
+        try:
+            if src == "-":
+                raw = sys.stdin.read()
+            elif src.lstrip().startswith("{"):
+                raw = src
+            else:
+                raw = Path(src).read_text(encoding="utf-8")
+            args = json.loads(raw)
+        except (OSError, ValueError) as e:
+            sys.exit(f"не удалось прочитать аргументы: {e}")
+        if not isinstance(args, dict):
+            sys.exit("аргументы должны быть JSON-объектом {...}")
     try:
         print(json.dumps(fn(**args), ensure_ascii=False, indent=2))
+    except TypeError as e:
+        sys.exit(f"неверные аргументы для {name}: {e}")
     except ElbaError as e:
         sys.exit(f"ошибка Эльбы: {e}")
 

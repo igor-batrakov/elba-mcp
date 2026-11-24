@@ -28,7 +28,10 @@ Issues = "https://github.com/igor-batrakov/elba-mcp/issues"
 elba-mcp = "elba_mcp:main"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "ruff",
+]
 
 [build-system]
 requires = ["hatchling>=1.27"]
@@ -42,3 +45,11 @@ only-include = ["elba_mcp.py"]
 
 [tool.hatch.build.targets.sdist]
 only-include = ["elba_mcp.py", "tests", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP", "RUF"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]

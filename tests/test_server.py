@@ -8,7 +8,6 @@ import io
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import threading
@@ -35,14 +34,28 @@ class Fake:
     """API Эльбы в памяти: счета, документы, лента оплат."""
 
     def __init__(self):
-        self.bills, self.posts, self.news, self.n = {}, [], [], 0
+        self.bills, self.posts, self.news, self.contractors, self.n = {}, [], [], [], 0
 
     def __call__(self, method, path, body=None, query=None):
         p = re.sub(r"^/organizations/[^/]+", "", path)
         if method == "GET" and p == "/bank-accounts":
             return 200, {"bankAccounts": [{"id": "ACC", "closed": False}]}
+        if method == "POST" and p == "/contractors/search":
+            flt = body["filter"]
+            matched = [c for c in self.contractors
+                       if (not flt.get("inn") or c.get("inn") == flt["inn"])
+                       and (not flt.get("kpp") or c.get("kpp") == flt["kpp"])
+                       and (not flt.get("name") or flt["name"].lower() in (c.get("name") or "").lower())]
+            return 200, {"contractors": matched}
+        if method == "POST" and p == "/contractors":
+            c = {"id": f"K{len(self.contractors) + 1}", **body}
+            self.contractors.append(c)
+            return 201, c
         if method == "GET" and p.startswith("/contractors/"):
             cid = p.split("/")[-1]
+            for c in self.contractors:
+                if c["id"] == cid:
+                    return 200, c
             return 200, {"id": cid, "name": f"ООО Клиент {cid}", "shortName": None}
         if method == "POST" and p == "/bills":
             self.n += 1
@@ -136,7 +149,7 @@ def test_request_errors_become_elba_errors(tmp_path, monkeypatch):
     monkeypatch.setenv("ELBA_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("ELBA_API_KEY", "test")
     s = load()
-    for err in (urllib.error.URLError("dns"), TimeoutError("t"), socket.timeout("t"), Resp(200, b"<html>")):
+    for err in (urllib.error.URLError("dns"), TimeoutError("t"), Resp(200, b"<html>")):
         urlopen_seq(s, monkeypatch, err)
         with pytest.raises(s.ElbaError) as e:
             s._request("GET", "/x")
@@ -166,7 +179,7 @@ def test_query_is_urlencoded(tmp_path, monkeypatch):
 
 
 def test_bank_account(env):
-    s, f, _ = env
+    s, _, _ = env
 
     def accounts(lst):
         s._request = lambda *a, **k: (200, {"bankAccounts": lst})
@@ -182,19 +195,122 @@ def test_bank_account(env):
 
 
 def test_bill_total_unknown_is_null(env):
-    s, f, _ = env
+    s, _, _ = env
     for items, total in (([{"sum": 100}, {"sum": 250.5}], 350.5), ([{"sum": 100}, {"sum": None}], None),
                          ([{"sum": 100}, {}], None), ([], None), ([{"sum": 0}], 0)):
-        s._request = lambda *a, **k: (200, {"id": "B", "warehouseItems": items})
+        s._request = lambda *a, items=items, **k: (200, {"id": "B", "warehouseItems": items})
         bill = s.elba_get_bill("B")
         assert bill["total"] == total
         assert ("totalWarning" in bill) == (total is None)
 
 
+def test_items_validation_and_nds_required(env):
+    s, f, _ = env
+    for bad in ([], [{"name": "  ", "price": 10}], [{"name": "x", "price": 0}], [{"name": "x", "price": -5}],
+                [{"name": "x", "price": True}], [{"name": "x", "price": float("nan")}],
+                [{"name": "x", "price": float("inf")}], [{"name": "x", "price": 10, "quantity": 0}],
+                [{"name": "x", "price": 10, "quantity": float("nan")}], [{"name": "x", "price": 10, "unit": ""}],
+                [{"name": "x", "price": 10, "unit": 123}], [{"name": "x", "price": 10, "qty": 2}],
+                [{"name": "x", "price": 10, "ndsRate": "nds5"}], [{"name": "x", "price": 10, "nds_rate": 0}]):
+        with pytest.raises(s.ElbaError):
+            s.elba_create_bill("C1", bad)
+    # при with_nds=True ставка обязательна (не подставляется nds22), а 0/пустая строка не подменяется общей
+    with pytest.raises(s.ElbaError, match="nds_rate"):
+        s.elba_create_bill("C1", ITEM, with_nds=True)
+    with pytest.raises(s.ElbaError, match="nds_rate"):
+        s.elba_create_bill("C1", [{"name": "x", "price": 100, "nds_rate": 0}], with_nds=True, nds_rate="nds20")
+    with pytest.raises(s.ElbaError, match="nds_rate"):
+        s.elba_create_bill("C1", [{"name": "x", "price": 100, "nds_rate": "   "}], with_nds=True, nds_rate="nds20")
+    with pytest.raises(s.ElbaError, match="nds_rate"):
+        s.elba_create_act("C1", ITEM, with_nds=True)
+    # при with_nds=False ставка nds_rate (кроме withoutNds) запрещена
+    with pytest.raises(s.ElbaError, match="with_nds=false"):
+        s.elba_create_bill("C1", ITEM, with_nds=False, nds_rate="nds5")
+    with pytest.raises(s.ElbaError, match="with_nds=false"):
+        s.elba_create_bill("C1", [{"name": "x", "price": 100, "nds_rate": "nds5"}])
+    # неизвестный type в УПД
+    with pytest.raises(s.ElbaError, match="type"):
+        s.elba_create_upd("C1", [{"name": "x", "price": 100, "type": "work"}])
+    assert f.bills == {} and f.posts == []
+
+    # валидные варианты с НДС: общая ставка, ставка на каждой позиции, unit=None → «усл.»
+    r1 = s.elba_create_bill("C1", [{"name": "Доработка", "price": 40000, "unit": None}], with_nds=True, nds_rate="nds5")
+    assert f.bills[r1["id"]]["warehouseItems"][0]["ndsRate"] == "nds5"
+    assert f.bills[r1["id"]]["warehouseItems"][0]["unitName"] == "усл."
+    # в elba_repeat_bill невалидная nds_rate=0 на позиции не заменяется ставкой образца
+    with pytest.raises(s.ElbaError, match="nds_rate"):
+        s.elba_repeat_bill(r1["id"], bill_date="2026-12-01", items=[{"name": "x", "price": 100, "nds_rate": 0}])
+    r2 = s.elba_create_bill("C2", [{"name": "Услуга", "price": 1000, "nds_rate": "nds7"}], with_nds=True)
+    assert f.bills[r2["id"]]["warehouseItems"][0]["ndsRate"] == "nds7"
+    s.elba_create_act("C1", ITEM, with_nds=True, nds_rate="nds5")
+    assert f.posts[-1][1]["warehouseItems"][0]["ndsRate"] == "nds5"
+    s.elba_create_upd("C1", [{"name": "Услуга", "price": 1000, "nds_rate": "nds7"}], with_nds=True)
+    assert f.posts[-1][1]["warehouseItems"][0]["ndsRate"] == "nds7"
+
+
+def test_create_contractor_dedup(env):
+    s, f, _ = env
+    c1 = s.elba_create_contractor("ООО Ромашка", inn=" 7700000000 ", kpp="770001001")
+    assert c1["inn"] == "7700000000" and c1["kpp"] == "770001001"
+    # тот же ИНН и КПП — блок
+    with pytest.raises(s.ElbaError, match="уже есть"):
+        s.elba_create_contractor("ООО Ромашка", inn="7700000000", kpp="770001001")
+    # тот же ИНН без КПП — тоже блок
+    with pytest.raises(s.ElbaError, match="allow_duplicate"):
+        s.elba_create_contractor("ООО Ромашка", inn="7700000000")
+    assert len(f.contractors) == 1
+    # филиал с другим КПП — создаётся
+    c2 = s.elba_create_contractor("ООО Ромашка (филиал)", inn="7700000000", kpp="770002001")
+    assert c2["kpp"] == "770002001"
+    # существующий контрагент без КПП — дубль при попытке создать с тем же ИНН и КПП
+    s.elba_create_contractor("ООО Лютик", inn="7700000002")
+    with pytest.raises(s.ElbaError, match="уже есть"):
+        s.elba_create_contractor("ООО Лютик", inn="7700000002", kpp="770001001")
+    # allow_duplicate=True — создаётся
+    s.elba_create_contractor("ООО Ромашка", inn="7700000000", kpp="770001001", allow_duplicate=True)
+    # пробельные inn/kpp не уходят пустой строкой
+    c_blank = s.elba_create_contractor("ИП Без ИНН", inn="   ", kpp="  ")
+    assert "inn" not in c_blank and "kpp" not in c_blank
+    assert len(f.contractors) == 5
+
+
+def test_mcp_tools_annotations_schemas_and_instructions(env):
+    import asyncio
+    s, f, _ = env
+    assert s.mcp.instructions and "черновиками" in s.mcp.instructions and "nds_rate" in s.mcp.instructions
+    tools = {t.name: t for t in asyncio.run(s.mcp.list_tools())}
+    assert len(tools) == 19
+    for name, t in tools.items():
+        assert t.annotations is not None, f"нет annotations у {name}"
+        assert t.annotations.destructive_hint is False
+    read_only = {n for n, t in tools.items() if t.annotations.read_only_hint}
+    assert read_only == {
+        "elba_organizations", "elba_templates", "elba_find_contractor", "elba_get_contractor",
+        "elba_get_bill", "elba_unpaid", "elba_report", "elba_lookup_inn",
+    }
+    non_ro_idempotent = {n for n, t in tools.items()
+                         if not t.annotations.read_only_hint and t.annotations.idempotent_hint}
+    assert non_ro_idempotent == {"elba_track_bill", "elba_link_publish"}
+    assert tools["elba_document_link"].annotations.idempotent_hint is False
+    # JSON Schema для items и nds_rate типизирована и запрещает лишние поля
+    bill_schema = tools["elba_create_bill"].input_schema
+    assert bill_schema["$defs"]["BillItem"]["additionalProperties"] is False
+    assert "nds5" in bill_schema["$defs"]["BillItem"]["properties"]["nds_rate"]["enum"]
+    upd_schema = tools["elba_create_upd"].input_schema
+    assert upd_schema["$defs"]["UpdItem"]["additionalProperties"] is False
+    assert set(upd_schema["$defs"]["UpdItem"]["properties"]["type"]["enum"]) == {"service", "product"}
+    # реальный MCP-вызов с лишним полем qty отклоняется до входа в инструмент
+    with pytest.raises(Exception, match="qty"):
+        asyncio.run(s.mcp.call_tool("elba_create_bill", {
+            "contractor_id": "C1", "items": [{"name": "x", "price": 100, "qty": 2}],
+        }))
+    assert f.bills == {}
+
+
 # --- счёт и журнал ---
 
 def test_bill_goes_to_journal(env):
-    s, f, tmp = env
+    s, _, tmp = env
     s.elba_create_bill("C1", ITEM, project="site.ru")
     e = journal(tmp)["bills"]["B1"]
     assert (e["number"], e["project"], e["requested"], e["total"], e["date"]) == ("101", "site.ru", 40000, 40000, TODAY)
@@ -239,7 +355,7 @@ def test_journal_failure_keeps_id(env):
     (tmp / "journal-ORG.json").write_text("[]", encoding="utf-8")
     r = s.elba_create_bill("C2", ITEM, allow_duplicate=True)
     assert r["id"] == "B2" and "journalWarning" in r
-    with pytest.raises(Exception):  # журнал не прочитать — проверка дублей невозможна, POST не уходит
+    with pytest.raises(AttributeError):  # журнал не прочитать — проверка дублей невозможна, POST не уходит
         s.elba_create_bill("C3", ITEM)
     assert len(f.bills) == 2
 
@@ -274,7 +390,7 @@ def test_upd_from_bill(env):
     path, body = f.posts[-1]
     assert path == "/universal-transfer-documents" and body["status"] == "status2"
     assert body["warehouseItems"][0]["productType"] == "service" and "ndsRate" not in body["warehouseItems"][0]
-    s.elba_create_bill("C3", [{"name": "Лицензия", "price": 5000}], with_nds=True)
+    s.elba_create_bill("C3", [{"name": "Лицензия", "price": 5000}], with_nds=True, nds_rate="nds22")
     s.elba_upd_from_bill("B2")
     body = f.posts[-1][1]
     assert body["status"] == "status1" and body["warehouseItems"][0]["ndsRate"] == "nds22"
@@ -375,15 +491,126 @@ def test_unpaid_unknown_sum_not_hidden_by_old(env):
     assert s.elba_unpaid()["debt"] is None and journal(tmp)["bills"]["B1"]["total"] is None
 
 
-def test_unpaid_uses_fresh_bill(env):
+def test_unpaid_uses_fresh_bill(env, monkeypatch):
     s, f, tmp = env
     s.elba_create_bill("C1", [{"name": "x", "price": 5000}])
     f.bills["B1"]["warehouseItems"][0].update(price=7000, sum=7000)
     f.bills["B1"].update(number="555", date="2026-10-25T00:00:00")
-    s._track = fails("диск")  # запись журнала внутри elba_get_bill не проходит
+    monkeypatch.setattr(s, "_write_json", fails("диск"))  # запись журнала не проходит
     b = s.elba_unpaid()["bills"][0]
     assert (b["total"], b["number"], b["date"]) == (7000, "555", "2026-10-25")
     assert journal(tmp)["bills"]["B1"]["total"] == 5000
+
+
+def test_journal_readonly_and_incremental_payments(env, monkeypatch):
+    s, f, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    f.pay("B1", "paid", 40000)
+
+    offsets, writes = [], 0
+    orig_req, orig_write = s._request, s._write_json
+
+    def spy_req(method, path, body=None, query=None):
+        if path.endswith("/document-news"):
+            offsets.append(query["offset"])
+        return orig_req(method, path, body, query)
+
+    def spy_write(path, data):
+        nonlocal writes
+        writes += 1
+        return orig_write(path, data)
+
+    s._request = spy_req
+    monkeypatch.setattr(s, "_write_json", spy_write)
+
+    assert s.elba_unpaid()["bills"] == []
+    assert offsets == [0]
+    assert journal(tmp)["payments_offset"] == 1
+
+    # повторные чтения без новых оплат не перезаписывают журнал и дочитывают с payments_offset=1
+    writes = 0
+    assert s._tracked("B1")["status"] == "paid"
+    assert s.elba_unpaid()["bills"] == []
+    assert s.elba_report()["total"]["paid"] == 40000
+    assert writes == 0
+    assert offsets == [0, 1, 1]
+
+    # новая оплата дочитывается инкрементально, не мешая elba_payment_news
+    s.elba_create_bill("C2", [{"name": "y", "price": 1000}])
+    f.pay("B2", "partiallyPaid", 400)
+    assert s.elba_unpaid()["debt"] == 600
+    assert offsets[-1] == 1 and journal(tmp)["payments_offset"] == 2
+    assert journal(tmp)["news_offset"] is None  # пользовательский курсор не сдвинут
+
+
+def test_contractor_name_fetched_outside_journal_lock(env, monkeypatch):
+    s, _, _ = env
+    in_lock = False
+    orig_locked = s._locked
+
+    def spy_locked(name, shared=False):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def cm():
+            nonlocal in_lock
+            with orig_locked(name, shared=shared):
+                if name == "journal.lock":
+                    in_lock = True
+                try:
+                    yield
+                finally:
+                    if name == "journal.lock":
+                        in_lock = False
+        return cm()
+
+    seen_in_lock = []
+    orig_req = s._request
+
+    def spy_req(method, path, body=None, query=None):
+        if "/contractors/" in path:
+            seen_in_lock.append(in_lock)
+        return orig_req(method, path, body, query)
+
+    monkeypatch.setattr(s, "_locked", spy_locked)
+    s._request = spy_req
+    s.elba_create_bill("C1", ITEM)
+    assert seen_in_lock == [False]
+
+
+def test_unpaid_batch_refresh_single_write_and_errors(env, monkeypatch):
+    s, _, _ = env
+    for i in range(1, 6):
+        s.elba_create_bill(f"C{i}", [{"name": f"Услуга {i}", "price": i * 1000}])
+
+    orig_req, orig_write = s._request, s._write_json
+    writes = 0
+
+    def flaky(method, path, body=None, query=None):
+        if method == "GET" and path.endswith("/bills/B3"):
+            raise s.ElbaError("HTTP 503")
+        return orig_req(method, path, body, query)
+
+    def spy_write(path, data):
+        nonlocal writes
+        writes += 1
+        return orig_write(path, data)
+
+    s._request = flaky
+    monkeypatch.setattr(s, "_write_json", spy_write)
+    u = s.elba_unpaid()
+    assert len(u["bills"]) == 5 and len(u["errors"]) == 1 and u["errors"][0]["id"] == "B3"
+    assert u["debt"] is None
+    assert writes == 1  # все 4 успешно перечитанных счёта записаны одним заходом
+
+
+def test_posix_journal_permissions(env):
+    s, _, tmp = env
+    if os.name != "posix":
+        pytest.skip("POSIX only")
+    s.elba_create_bill("C1", ITEM)
+    assert (tmp.stat().st_mode & 0o777) == 0o700
+    assert ((tmp / "journal-ORG.json").stat().st_mode & 0o777) == 0o600
 
 
 def test_refresh_syncs_requisites_and_duplicate_sum(env):
@@ -416,7 +643,7 @@ def test_contractor_change_drops_old_name(env):
 
 
 def test_organizations_have_separate_journals(env):
-    s, f, tmp = env
+    s, _, tmp = env
     s.elba_create_bill("C1", ITEM)
     s.elba_payment_news()
     s._org = lambda: "ORG2"
@@ -454,7 +681,7 @@ def test_race_creates_one_document(env):
 
 
 def test_parallel_processes_keep_all_entries(env):
-    s, f, tmp = env
+    _, _, tmp = env
     worker = tmp / "worker.py"
     worker.write_text(
         "import importlib.util, sys\n"
@@ -606,7 +833,7 @@ def test_report_edge_cases(env):
 
 
 def test_report_no_project_group_is_separate(env):
-    s, f, _ = env
+    s, _, _ = env
     s.elba_create_bill("C1", [{"name": "x", "price": 1000}])
     s.elba_create_bill("C2", [{"name": "y", "price": 2000}], project="без проекта")
     groups = s.elba_report()["byProject"]
@@ -669,7 +896,7 @@ def test_repeat_bill(env):
         s.elba_repeat_bill("B1", bill_date="2026-12-01")
     assert len(f.bills) == n
 
-    s.elba_create_bill("C5", [{"name": "Лицензия", "price": 100}], with_nds=True, bill_date="2026-10-01")
+    s.elba_create_bill("C5", [{"name": "Лицензия", "price": 100}], with_nds=True, nds_rate="nds22", bill_date="2026-10-01")
     nds_bill = f"B{f.n}"
     r = s.elba_repeat_bill(nds_bill, bill_date="2026-12-01")
     assert f.bills[r["id"]]["withNDS"] is True and f.bills[r["id"]]["warehouseItems"][0]["ndsRate"] == "nds22"
@@ -727,5 +954,155 @@ def test_prompts(env):
     text = s.elba_invoice("ООО Ромашка", "доработка сайта", "40 000")
     assert "ООО Ромашка" in text and "elba_create_bill" in text and "не отправляй" in text
     close = s.elba_close_work("114")
-    assert "elba_act_from_bill" in close and "даже если счёт оплачен" in close
+    assert "elba_act_from_bill" in close and "даже если счёт оплачен" in close and "elba_report(number=" in close
     assert "14" in s.elba_remind_debtors(14)
+
+
+def test_report_filter_number_and_status(env):
+    s, f, _ = env
+    s.elba_create_bill("C1", [{"name": "a", "price": 1000}])
+    s.elba_create_bill("C2", [{"name": "b", "price": 2000}])
+    s.elba_create_bill("C3", [{"name": "c", "price": 3000}])
+    f.pay("B1", "paid", 1000)
+    f.bills["B3"]["status"] = "rejected"
+    s.elba_get_bill("B3")
+
+    r_num = s.elba_report(number=" 102 ")
+    assert [b["id"] for b in r_num["bills"]] == ["B2"] and r_num["total"]["billed"] == 2000
+    assert [b["id"] for b in s.elba_report(status="paid")["bills"]] == ["B1"]
+    assert [b["id"] for b in s.elba_report(status="notPaid")["bills"]] == ["B2"]
+    assert [b["id"] for b in s.elba_report(status="rejected")["bills"]] == ["B3"]
+    assert [b["id"] for b in s.elba_report()["bills"]] == ["B1", "B2"]
+
+
+def test_act_and_upd_links_in_journal(env, monkeypatch):
+    s, _, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    act = s.elba_act_from_bill("B1")
+    upd = s.elba_upd_from_bill("B1")
+
+    act_link = s.elba_document_link(act["id"])
+    upd_link = s.elba_document_link(upd["id"])
+    e = journal(tmp)["bills"]["B1"]
+    assert e["actLink"] == act_link["url"] and e["actLinkId"] == act_link["id"] and e["actLinkPublished"] is True
+    assert e["updLink"] == upd_link["url"] and e["updLinkId"] == upd_link["id"] and e["updLinkPublished"] is True
+
+    # снятие и возврат публикации для акта и УПД работают по document_id без link_id
+    r_act = s.elba_link_publish(act["id"])
+    assert r_act == {"linkId": act_link["id"], "published": False}
+    assert journal(tmp)["bills"]["B1"]["actLinkPublished"] is False
+    r_upd = s.elba_link_publish(upd["id"], published=False)
+    assert r_upd == {"linkId": upd_link["id"], "published": False}
+    assert journal(tmp)["bills"]["B1"]["updLinkPublished"] is False
+
+    # документ не из журнала не вызывает перезапись журнала
+    writes = 0
+    orig_write = s._write_json
+
+    def spy_write(path, data):
+        nonlocal writes
+        writes += 1
+        return orig_write(path, data)
+
+    monkeypatch.setattr(s, "_write_json", spy_write)
+    s.elba_document_link("UNKNOWN9")
+    assert writes == 0
+
+
+def test_find_contractor_and_async_task(env, monkeypatch):
+    s, f, _ = env
+    with pytest.raises(s.ElbaError, match="inn или name"):
+        s.elba_find_contractor()
+    s.elba_create_contractor("ООО Альфа", inn="7700000010")
+    assert len(s.elba_find_contractor(name="альфа")) == 1
+
+    # 202 + опрос long-running-tasks: completed и failed
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    polls = iter([
+        (200, {"status": "running"}),
+        (200, {"status": "completed", "result": {"contractors": [{"id": "K9", "name": "ООО Бета"}]}}),
+    ])
+
+    def async_req(method, path, body=None, query=None):
+        if path.endswith("/contractors/search"):
+            return 202, {"id": "T1"}
+        if path == "/long-running-tasks/T1":
+            return next(polls)
+        return f(method, path, body, query)
+
+    s._request = async_req
+    assert s.elba_find_contractor(inn="7700000020") == [{"id": "K9", "name": "ООО Бета"}]
+
+    s._request = lambda m, p, b=None, q=None: (
+        (202, {"id": "T2"}) if p.endswith("/contractors/search")
+        else (200, {"status": "failed", "errorDescription": "boom"})
+    )
+    with pytest.raises(s.ElbaError, match="boom"):
+        s.elba_find_contractor(inn="7700000020")
+
+
+def test_organizations_and_templates(env):
+    s, f, _ = env
+
+    def req(method, path, body=None, query=None):
+        if path == "/organizations":
+            return 200, {"organizations": [{"id": "ORG1", "name": "ИП Тест"}]}
+        if path == "/organizations/ORG1/bank-accounts":
+            return 200, {"bankAccounts": [{"id": "A1", "closed": False}]}
+        if path == "/organizations/ORG/document-templates":
+            return 200, {"documentTemplates": [{"id": "T1", "name": "Базовый"}]}
+        return f(method, path, body, query)
+
+    s._request = req
+    orgs = s.elba_organizations()
+    assert orgs["organizations"][0]["bankAccounts"] == [{"id": "A1", "closed": False}]
+    assert s.elba_templates() == [{"id": "T1", "name": "Базовый"}]
+
+
+def test_cli(env, capsys, monkeypatch, tmp_path):
+    s, _, _ = env
+    s.elba_create_contractor("ООО Гамма", inn="7700000030")
+
+    s._cli(["--help"])
+    assert "elba-mcp list" in capsys.readouterr().out
+
+    s._cli(["list"])
+    listed = capsys.readouterr().out
+    assert "elba_create_bill" in listed and "elba_invoice" not in listed
+
+    # инлайн JSON-строка
+    s._cli(["call", "elba_find_contractor", '{"inn": "7700000030"}'])
+    assert json.loads(capsys.readouterr().out)[0]["name"] == "ООО Гамма"
+
+    # файл args.json
+    argf = tmp_path / "args.json"
+    argf.write_text('{"inn": "7700000030"}', encoding="utf-8")
+    s._cli(["call", "elba_find_contractor", str(argf)])
+    assert json.loads(capsys.readouterr().out)[0]["name"] == "ООО Гамма"
+
+    # stdin "-"
+    monkeypatch.setattr(s.sys, "stdin", io.StringIO('{"inn": "7700000030"}'))
+    s._cli(["call", "elba_find_contractor", "-"])
+    assert json.loads(capsys.readouterr().out)[0]["name"] == "ООО Гамма"
+
+    # @mcp.prompt нельзя вызвать как инструмент
+    with pytest.raises(SystemExit, match="нет инструмента elba_invoice"):
+        s._cli(["call", "elba_invoice", "{}"])
+    # неверные аргументы и ошибка Эльбы — понятный SystemExit
+    with pytest.raises(SystemExit, match="неверные аргументы"):
+        s._cli(["call", "elba_unpaid", '{"unknown": 1}'])
+    with pytest.raises(SystemExit, match="ошибка Эльбы"):
+        s._cli(["call", "elba_find_contractor", "{}"])
+
+
+def test_script_and_pyproject_metadata_in_sync():
+    import tomllib
+    root = SERVER.parent
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    text = SERVER.read_text(encoding="utf-8")
+    m = re.search(r"# /// script\n((?:# .*\n)+)# ///", text)
+    assert m, "нет блока PEP 723 # /// script"
+    script_toml = "\n".join(line.removeprefix("# ") for line in m.group(1).splitlines())
+    script = tomllib.loads(script_toml)
+    assert script["requires-python"] == pyproject["requires-python"]
+    assert script["dependencies"] == pyproject["dependencies"]

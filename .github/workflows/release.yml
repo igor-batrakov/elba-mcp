@@ -19,6 +19,7 @@ jobs:
         run: |
           v=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' elba_mcp.py)
           test "v$v" = "$GITHUB_REF_NAME" || { echo "тег $GITHUB_REF_NAME, а __version__ = $v"; exit 1; }
+      - run: uv run --locked ruff check .
       - run: uv run --locked pytest -q
       - run: uv build
       - run: uv publish --trusted-publishing always
