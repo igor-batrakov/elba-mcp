@@ -593,10 +593,29 @@ _READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_
 _UPDATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 _CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
 
+
+def _tool(annotations: ToolAnnotations):
+    """@mcp.tool, но непредвиденное исключение (KeyError на неожиданном ответе Эльбы и т. п.) доходит
+    до клиента текстом: SDK показывает текст только у ToolError (ElbaError), прочие — «Error executing tool».
+    Возвращает исходную функцию: прямые вызовы (CLI, тесты) видят исключения как есть."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except ElbaError:
+                raise
+            except Exception as e:
+                hint = "" if annotations.read_only_hint else " — документ мог создаться, проверьте в Эльбе перед повтором"
+                raise ElbaError(f"неожиданный ответ или сбой: {type(e).__name__}: {e}{hint}") from e
+        mcp.tool(annotations=annotations)(wrapper)
+        return fn
+    return deco
+
 mcp = MCPServer("elba", version=__version__, instructions=_INSTRUCTIONS)
 
 
-@mcp.tool(annotations=_READ)
+@_tool(_READ)
 def elba_organizations() -> dict:
     """Организации, доступные по ключу, и их банковские счета."""
     _, res = _request("GET", "/organizations", query={"offset": 0, "limit": 100})
@@ -606,7 +625,7 @@ def elba_organizations() -> dict:
     return res
 
 
-@mcp.tool(annotations=_READ)
+@_tool(_READ)
 def elba_templates() -> list[dict]:
     """Шаблоны документов (счета, акты, договоры) и их теги (placeholders) — id для template_id в счетах и актах.
     У тега, заданного в ELBA_PLACEHOLDERS, есть "default" — значение, которое подставится, если тег не передать."""
@@ -620,7 +639,7 @@ def elba_templates() -> list[dict]:
     return templates
 
 
-@mcp.tool(annotations=_READ)
+@_tool(_READ)
 def elba_find_contractor(inn: str | None = None, name: str | None = None, kpp: str | None = None) -> list[dict]:
     """Найти контрагента в Эльбе по ИНН (надёжнее) и/или названию."""
     flt = {k: v for k, v in {"inn": inn, "name": name, "kpp": kpp}.items() if v}
@@ -632,13 +651,13 @@ def elba_find_contractor(inn: str | None = None, name: str | None = None, kpp: s
     return res["contractors"]
 
 
-@mcp.tool(annotations=_READ)
+@_tool(_READ)
 def elba_get_contractor(contractor_id: str) -> dict:
     """Карточка контрагента с контактами."""
     return _request("GET", f"/organizations/{_org()}/contractors/{contractor_id}")[1]
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_create_contractor(
     name: str,
     inn: str | None = None,
@@ -679,7 +698,7 @@ def elba_create_contractor(
         return _request("POST", f"/organizations/{_org()}/contractors", payload)[1]
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_create_bill(
     contractor_id: str,
     items: list[BillItem],
@@ -759,7 +778,7 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
     return out
 
 
-@mcp.tool(annotations=_READ)
+@_tool(_READ)
 def elba_get_bill(bill_id: str) -> dict:
     """Счёт по id: номер, позиции, сумма, заполненные теги шаблона (placeholderItems и словарь placeholders)
     и статус оплаты (notPaid, paid, partiallyPaid, rejected, overdue).
@@ -773,14 +792,14 @@ def elba_get_bill(bill_id: str) -> dict:
     return bill
 
 
-@mcp.tool(annotations=_UPDATE)
+@_tool(_UPDATE)
 def elba_track_bill(bill_id: str, project: str | None = None) -> dict:
     """Добавить в журнал счёт, выставленный не через этот сервер (в Эльбе вручную или до появления журнала).
     Этим же инструментом можно обновить project у уже отслеживаемого счёта."""
     return _track(_fetch_bill(bill_id), project)
 
 
-@mcp.tool(annotations=_READ)
+@_tool(_READ)
 def elba_unpaid(recheck_all: bool = False) -> dict:
     """Неоплаченные счета из журнала со статусом из Эльбы и оплаченной частью из ленты оплат.
     Оплаченные и отменённые перечитываются, если лента расходится с журналом; recheck_all=true — все.
@@ -814,7 +833,7 @@ def elba_unpaid(recheck_all: bool = False) -> dict:
     }
 
 
-@mcp.tool(annotations=_READ)
+@_tool(_READ)
 def elba_report(
     project: str | None = None,
     contractor_id: str | None = None,
@@ -873,7 +892,7 @@ def elba_report(
     }
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_payment_news() -> dict:
     """Оплаты по счетам с прошлой проверки (лента новостей Эльбы): счёт, статус, сумма счёта и сколько пришло.
     Обновляет статусы в журнале. Первый вызов только ставит отметку в конец ленты — история не выводится."""
@@ -914,7 +933,7 @@ def elba_payment_news() -> dict:
     return {"payments": out}
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_create_act(
     contractor_id: str,
     items: list[BillItem],
@@ -994,7 +1013,7 @@ def _post_from_bill(bill: dict, kind: str, path: str, body: dict) -> dict:
     return out
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_act_from_bill(
     bill_id: str,
     act_date: str | None = None,
@@ -1014,7 +1033,7 @@ def elba_act_from_bill(
         return _post_from_bill(bill, "act", "acts", body)
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_create_upd(
     contractor_id: str,
     items: list[UpdItem],
@@ -1048,7 +1067,7 @@ def elba_create_upd(
     return _request("POST", path, {k: v for k, v in body.items() if v is not None})[1]
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_upd_from_bill(
     bill_id: str,
     upd_date: str | None = None,
@@ -1086,7 +1105,7 @@ def _link_keys(prefix: str) -> tuple[str, str, str]:
     return f"{prefix}Link", f"{prefix}LinkId", f"{prefix}LinkPublished"
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_document_link(document_id: str, with_signatures: bool = True, qr_payment: bool = True) -> dict:
     """Публичная ссылка на счёт, акт или УПД — её отправляют клиенту, по ней документ открывается и скачивается в PDF.
     with_signatures — с печатью и подписью; qr_payment — оплата по QR (только для счетов).
@@ -1121,7 +1140,7 @@ def _link_id(url: str | None) -> str | None:
     return f"{tail[:8]}-{tail[8:12]}-{tail[12:16]}-{tail[16:20]}-{tail[20:]}"
 
 
-@mcp.tool(annotations=_UPDATE)
+@_tool(_UPDATE)
 def elba_link_publish(
     document_id: str | None = None,
     link_id: str | None = None,
@@ -1159,7 +1178,7 @@ def elba_link_publish(
     return out
 
 
-@mcp.tool(annotations=_CREATE)
+@_tool(_CREATE)
 def elba_repeat_bill(
     bill_id: str,
     bill_date: str | None = None,
@@ -1213,7 +1232,7 @@ def _fns(req: urllib.request.Request) -> dict:
         raise ElbaError(f"ФНС: {type(e).__name__} {e}") from None
 
 
-@mcp.tool(annotations=_READ)
+@_tool(_READ)
 def elba_lookup_inn(inn: str) -> list[dict]:
     """Реквизиты организации или ИП по ИНН из ЕГРЮЛ/ЕГРИП ФНС (egrul.nalog.ru, без ключа):
     полное и краткое название, КПП, ОГРН, руководитель, дата регистрации, дата прекращения деятельности.

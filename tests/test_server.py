@@ -1334,3 +1334,21 @@ def test_template_lookup_lazy_and_bad_list(env, monkeypatch):
     s._request = lambda *a, **k: (200, {})
     with pytest.raises(s.ElbaError, match="неожиданный ответ"):
         s.elba_templates()
+
+
+def test_unexpected_exception_text_reaches_mcp_client(env):
+    """Неожиданный ответ Эльбы (нет поля) — текстом клиенту, а не голое «Error executing tool»."""
+    import anyio
+    s, _, _ = env
+    s._request = lambda *a, **k: (200, {"что-то": []})
+
+    async def call(name, args):
+        try:
+            await s.mcp.call_tool(name, args)
+        except Exception as e:
+            return str(e)
+
+    msg = anyio.run(call, "elba_find_contractor", {"inn": "7700000030"})
+    assert "KeyError" in msg and "contractors" in msg and "документ мог создаться" not in msg
+    msg = anyio.run(call, "elba_create_contractor", {"name": "ООО Тест", "inn": "7700000031"})
+    assert "документ мог создаться" in msg
