@@ -148,6 +148,17 @@ def _wait_task(task: dict, timeout: float = 30) -> dict:
         time.sleep(1)
 
 
+_NDS_PCT = {"nds0": 0, "nds5": 5, "nds10": 10, "nds18": 18, "nds20": 20, "nds22": 22}
+
+
+def _payable(rows: list[dict], with_nds: bool | None, sums_with_nds: bool | None) -> float:
+    """Сумма к оплате по позициям (price, quantity, ndsRate): при «НДС сверху» — с НДС, чтобы 100 + 20% и
+    120 «в том числе» считались для дублей одной суммой."""
+    top = with_nds and not sums_with_nds
+    return round(sum(float(r["price"]) * float(r["quantity"]) * (1 + (_NDS_PCT.get(r.get("ndsRate"), 0) if top else 0) / 100)
+                     for r in rows), 2)
+
+
 def _sums_with_nds(with_nds: bool, sums_with_nds: bool | None) -> bool | None:
     """sumsWithNDS для Эльбы: цена позиции уже включает НДС. Без with_nds — ошибка, а не тихий счёт без НДС."""
     if sums_with_nds and not with_nds:
@@ -443,9 +454,9 @@ def _apply_bill_entry(j: dict, bill: dict, cname: str | None = None,
     if "warehouseItems" in bill:
         entry["total"] = _total(bill)
         rows = bill["warehouseItems"] or []
-        # requested — цена × количество, как при создании: по нему ловятся дубли
+        # requested — к оплате, как при создании: по нему ловятся дубли
         if rows and all(r.get("price") is not None and r.get("quantity") is not None for r in rows):
-            entry["requested"] = round(sum(float(r["price"]) * float(r["quantity"]) for r in rows), 2)
+            entry["requested"] = _payable(rows, bill.get("withNDS"), bill.get("sumsWithNds"))
         else:
             entry.pop("requested", None)
     return {"id": bill["id"], **entry}
@@ -769,7 +780,7 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
     template_id = (template_id or "").strip() or None
     sums = _sums_with_nds(with_nds, sums_with_nds)
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
-    requested = round(sum(float(r["price"]) * float(r["quantity"]) for r in rows), 2)
+    requested = _payable(rows, with_nds, sums)
     if not allow_duplicate:
         with _journal(write=False) as j:
             dups = [
@@ -1039,7 +1050,7 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
         raise ElbaError(f"в счёте {bill_id} нет позиций")
     body = {
         "contractorId": bill.get("contractorId"),
-        "bankAccountId": _bank_account(org, bill.get("bankAccountId")),
+        "bankAccountId": bill.get("bankAccountId"),  # как в счёте; пустой — решает Эльба, как и для счёта
         "sumsWithNDS": bill.get("sumsWithNds"),
         "withDiscount": bill.get("withDiscount"),
         "reasonName": "Счёт",

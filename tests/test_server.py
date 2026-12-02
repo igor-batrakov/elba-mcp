@@ -69,7 +69,7 @@ class Fake:
             bill = {
                 "id": bid, "number": str(100 + self.n), "date": body["date"] + "T00:00:00",
                 "contractorId": body["contractorId"], "bankAccountId": body.get("bankAccountId"),
-                "withNDS": body["withNDS"], "status": "notPaid", "sumsWithNds": body.get("sumsWithNDS", False), "withDiscount": False,
+                "withNDS": body["withNDS"], "status": "notPaid", "sumsWithNds": body.get("sumsWithNDS"), "withDiscount": False,
                 "templateId": body.get("templateId"),
                 "warehouseItems": [{**r, "sum": r["price"] * r["quantity"], "ndsRate": r.get("ndsRate", "withoutNds")}
                                    for r in body["warehouseItems"]],
@@ -1382,7 +1382,7 @@ def test_sums_with_nds(env):
     # null у образца не превращается в false
     f.bills[r["id"]]["sumsWithNds"] = None
     s.elba_repeat_bill(r["id"], bill_date="2027-02-01", allow_duplicate=True)
-    assert f.bills["B3"]["sumsWithNds"] is False  # Fake: поле не передано — значение Эльбы по умолчанию
+    assert f.bills["B3"]["sumsWithNds"] is None  # Fake хранит отправленное: поле не передано
     s.elba_create_act("C1", ITEM, with_nds=True, nds_rate="nds20", sums_with_nds=True)
     assert f.posts[-1][1]["sumsWithNDS"] is True
     s.elba_create_upd("C1", ITEM, with_nds=True, nds_rate="nds20")
@@ -1477,8 +1477,27 @@ def test_find_contractor_strips(env):
 
 def test_cli_type_error_inside_tool_is_not_bad_args(env, monkeypatch):
     s, _, _ = env
-    s._request = lambda *a, **k: (200, None)
-    with pytest.raises(AttributeError):  # сбой внутри инструмента — не SystemExit «неверные аргументы»
+    s._request = lambda *a, **k: (200, {"warehouseItems": 5})
+    with pytest.raises(TypeError):  # TypeError внутри инструмента — не SystemExit «неверные аргументы»
         s._cli(["call", "elba_get_bill", '{"bill_id": "B1"}'])
     with pytest.raises(SystemExit, match="неверные аргументы"):
         s._cli(["call", "elba_get_bill", '{"bill": "B1"}'])
+
+
+def test_duplicate_compares_amount_payable(env):
+    s, f, _ = env
+    s.elba_create_bill("C1", [{"name": "x", "price": 100}], with_nds=True, nds_rate="nds20")
+    # 120 «в том числе НДС» = 100 + 20% сверху — тот же счёт к оплате
+    with pytest.raises(s.ElbaError, match="allow_duplicate"):
+        s.elba_create_bill("C1", [{"name": "x", "price": 120}], with_nds=True, nds_rate="nds20", sums_with_nds=True)
+    # 100 «в том числе» — другая сумма, не дубль
+    s.elba_create_bill("C1", [{"name": "x", "price": 100}], with_nds=True, nds_rate="nds20", sums_with_nds=True)
+    assert len(f.bills) == 2
+
+
+def test_from_bill_keeps_bank_account_of_bill(env):
+    s, f, _ = env
+    s.elba_create_bill("C1", ITEM)
+    f.bills["B1"]["bankAccountId"] = None
+    s.elba_act_from_bill("B1")
+    assert "bankAccountId" not in f.posts[-1][1]
