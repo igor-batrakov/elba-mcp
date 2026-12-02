@@ -34,17 +34,17 @@ class Fake:
     """API Эльбы в памяти: счета, документы, лента оплат."""
 
     def __init__(self):
-        self.bills, self.posts, self.news, self.contractors, self.templates, self.n = {}, [], [], [], {}, 0
+        self.bills, self.posts, self.news, self.contractors, self.n = {}, [], [], [], 0
+        # GET document-templates/{id} не моделируется: в Эльбе он отвечает 404 на системные шаблоны
+        self.templates = {tid: {"id": tid, "name": tid, "documentType": "bill", "withFacture": True,
+                                "placeholders": []} for tid in ("T1", "T_EMPTY")}
 
     def __call__(self, method, path, body=None, query=None):
         p = re.sub(r"^/organizations/[^/]+", "", path)
         if method == "GET" and p == "/bank-accounts":
             return 200, {"bankAccounts": [{"id": "ACC", "closed": False}]}
-        if method == "GET" and p.startswith("/document-templates/"):
-            tid = p.split("/")[-1]
-            return 200, self.templates.get(
-                tid, {"id": tid, "name": tid, "documentType": "bill", "withFacture": True, "placeholders": []},
-            )
+        if method == "GET" and p == "/document-templates":
+            return 200, {"documentTemplates": list(self.templates.values())}
         if method == "POST" and p == "/contractors/search":
             flt = body["filter"]
             matched = [c for c in self.contractors
@@ -1246,3 +1246,24 @@ def test_env_parses_json_placeholders_from_dotenv(env):
         encoding="utf-8",
     )
     assert s._default_placeholders() == {"Срок действия счета в днях": "30"}
+
+
+def test_unknown_template_is_error(env):
+    s, _, _ = env
+    with pytest.raises(s.ElbaError, match="нет в списке шаблонов"):
+        s.elba_create_bill("C1", ITEM, template_id="NOPE")
+
+
+def test_elba_error_text_reaches_mcp_client(env):
+    """Текст ElbaError доходит до клиента MCP, а не только «Error executing tool»."""
+    import anyio
+    s, _, _ = env
+
+    async def call():
+        try:
+            await s.mcp.call_tool("elba_create_bill", {"contractor_id": "C1", "items": ITEM, "template_id": "NOPE"})
+        except Exception as e:
+            return str(e)
+
+    msg = anyio.run(call)
+    assert "нет в списке шаблонов" in msg

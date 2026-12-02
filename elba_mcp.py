@@ -36,6 +36,7 @@ except ImportError:  # Windows
     import msvcrt
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 __version__ = "0.1.2"  # единственное место версии: pyproject.toml читает её отсюда
@@ -64,8 +65,9 @@ class UpdItem(BillItem):
     type: NotRequired[ProductType]
 
 
-class ElbaError(Exception):
-    pass
+class ElbaError(ToolError):
+    """Ожидаемая ошибка: MCP отдаёт её текст клиенту. Прочие исключения SDK скрывает
+    за голым «Error executing tool <имя>»."""
 
 
 def _env(name: str) -> str | None:
@@ -259,7 +261,12 @@ def _resolve_placeholders(
         if given:
             raise ElbaError("переданы placeholders, но не указан template_id")
         return None
-    tpl = _request("GET", f"/organizations/{org}/document-templates/{template_id}")[1]
+    # Теги — из списка шаблонов: GET document-templates/{id} на системный шаблон «Счёт» отвечает 404,
+    # хотя список его отдаёт и Эльба сама ставит его в счета.
+    templates = _request("GET", f"/organizations/{org}/document-templates", query={"offset": 0, "limit": 100})[1]
+    tpl = next((t for t in templates.get("documentTemplates") or [] if t.get("id") == template_id), None)
+    if tpl is None:
+        raise ElbaError(f"шаблона {template_id} нет в списке шаблонов организации (elba_templates)")
     tpl_tags = list(dict.fromkeys(p["name"] for p in (tpl.get("placeholders") or []) if p.get("name")))
     tpl_set = set(tpl_tags)
     extra = [k for k in given if k not in tpl_set]
