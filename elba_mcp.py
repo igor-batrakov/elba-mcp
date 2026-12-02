@@ -470,8 +470,9 @@ def _apply_bill_entry(j: dict, bill: dict, cname: str | None = None,
         if rows and all(r.get("price") is not None and r.get("quantity") is not None for r in rows):
             entry["requested"] = _payable(rows, bill.get("withNDS"), bill.get("sumsWithNds"))
             entry["requestedPayable"] = True  # до 0.1.3 requested хранил сумму без НДС сверху
-        else:
+        elif not (extra and "requested" in extra):  # при создании сумма известна из запроса — оставить её
             entry.pop("requested", None)
+            entry.pop("requestedPayable", None)  # иначе дубль сверялся бы с total только как с суммой к оплате
     return {"id": bill["id"], **entry}
 
 

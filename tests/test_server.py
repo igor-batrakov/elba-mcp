@@ -1563,3 +1563,24 @@ def test_from_bill_without_bank_and_several_accounts(env):
     with pytest.raises(s.ElbaError, match="не указан банковский счёт"):
         s.elba_act_from_bill("B1")
     assert not f.posts
+
+
+def test_partial_readback_keeps_requested(env):
+    s, _, _ = env
+    real = s._request
+
+    def partial(method, path, body=None, query=None):
+        code, res = real(method, path, body, query)
+        if method == "GET" and "/bills/" in path:
+            res["warehouseItems"][0]["price"] = None
+        return code, res
+
+    s._request = partial
+    s.elba_create_bill("C1", [{"name": "x", "price": 100}], with_nds=True, nds_rate="nds20")
+    e = s._tracked("B1")
+    assert e["requested"] == 120 and e["requestedPayable"] is True
+    with pytest.raises(s.ElbaError, match="allow_duplicate"):
+        s.elba_create_bill("C1", [{"name": "x", "price": 100}], with_nds=True, nds_rate="nds20")
+    # перечитали позже, цены всё ещё нет — сумма и пометка уходят вместе
+    s.elba_track_bill("B1")
+    assert "requested" not in s._tracked("B1") and "requestedPayable" not in s._tracked("B1")
