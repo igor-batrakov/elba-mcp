@@ -27,6 +27,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
@@ -155,8 +156,9 @@ def _payable(rows: list[dict], with_nds: bool | None, sums_with_nds: bool | None
     """Сумма к оплате по позициям (price, quantity, ndsRate): при «НДС сверху» — с НДС, чтобы 100 + 20% и
     120 «в том числе» считались для дублей одной суммой."""
     top = with_nds and not sums_with_nds
-    return round(sum(float(r["price"]) * float(r["quantity"]) * (1 + (_NDS_PCT.get(r.get("ndsRate"), 0) if top else 0) / 100)
-                     for r in rows), 2)
+    total = sum(Decimal(str(r["price"])) * Decimal(str(r["quantity"]))
+                * (1 + Decimal(_NDS_PCT.get(r.get("ndsRate"), 0) if top else 0) / 100) for r in rows)
+    return float(Decimal(total).quantize(Decimal("0.01"), ROUND_HALF_UP))  # Decimal: 10.675 → 10.68 при любом пути
 
 
 def _sums_with_nds(with_nds: bool, sums_with_nds: bool | None) -> bool | None:
@@ -457,6 +459,7 @@ def _apply_bill_entry(j: dict, bill: dict, cname: str | None = None,
         # requested — к оплате, как при создании: по нему ловятся дубли
         if rows and all(r.get("price") is not None and r.get("quantity") is not None for r in rows):
             entry["requested"] = _payable(rows, bill.get("withNDS"), bill.get("sumsWithNds"))
+            entry["requestedPayable"] = True  # до 0.1.3 requested хранил сумму без НДС сверху
         else:
             entry.pop("requested", None)
     return {"id": bill["id"], **entry}
@@ -781,12 +784,14 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
     sums = _sums_with_nds(with_nds, sums_with_nds)
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
     requested = _payable(rows, with_nds, sums)
+    net = _payable(rows, False, None)  # без НДС сверху — так requested считался до 0.1.3
     if not allow_duplicate:
         with _journal(write=False) as j:
             dups = [
                 {"id": bid, **e} for bid, e in j["bills"].items()
                 if e.get("contractorId") == contractor_id
-                and e.get("requested", e.get("total")) == requested
+                # старые записи: совпадение с любой из сумм — лишний вопрос лучше молча созданного дубля
+                and e.get("requested", e.get("total")) in ((requested,) if e.get("requestedPayable") else (requested, net))
                 and e.get("date")
                 and abs((date.fromisoformat(bill_date) - date.fromisoformat(e["date"])).days) <= DUP_DAYS
             ]
@@ -1050,7 +1055,7 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
         raise ElbaError(f"в счёте {bill_id} нет позиций")
     body = {
         "contractorId": bill.get("contractorId"),
-        "bankAccountId": bill.get("bankAccountId"),  # как в счёте; пустой — решает Эльба, как и для счёта
+        "bankAccountId": bill.get("bankAccountId") or _no_bank_in_bill(org, bill),
         "sumsWithNDS": bill.get("sumsWithNds"),
         "withDiscount": bill.get("withDiscount"),
         "reasonName": "Счёт",
@@ -1059,6 +1064,16 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
         "warehouseItems": items,
     }
     return bill, body
+
+
+def _no_bank_in_bill(org: str, bill: dict) -> None:
+    """В счёте нет банковского счёта: при одном открытом Эльба поставит его же, при нескольких — не угадывать."""
+    _, res = _request("GET", f"/organizations/{org}/bank-accounts", query={"offset": 0, "limit": 100})
+    opened = [a for a in res["bankAccounts"] if not a["closed"]]
+    if len(opened) > 1:
+        raise ElbaError(f"в счёте {bill.get('number')} не указан банковский счёт, а открытых {len(opened)} — "
+                        "укажите его в счёте в Эльбе или создайте документ elba_create_act / elba_create_upd")
+    return None
 
 
 def _post_from_bill(bill: dict, kind: str, path: str, body: dict) -> dict:

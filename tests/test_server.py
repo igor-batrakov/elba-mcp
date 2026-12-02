@@ -1501,3 +1501,37 @@ def test_from_bill_keeps_bank_account_of_bill(env):
     f.bills["B1"]["bankAccountId"] = None
     s.elba_act_from_bill("B1")
     assert "bankAccountId" not in f.posts[-1][1]
+
+
+def test_duplicate_legacy_entry_and_rounding(env, tmp_path):
+    s, _, _ = env
+    s.elba_create_bill("C1", [{"name": "x", "price": 100}], with_nds=True, nds_rate="nds20")
+    # запись до 0.1.3: requested без НДС сверху и без пометки
+    path = tmp_path / "journal-ORG.json"
+    j = json.loads(path.read_text(encoding="utf-8"))
+    j["bills"]["B1"].update(requested=100)
+    j["bills"]["B1"].pop("requestedPayable")
+    path.write_text(json.dumps(j), encoding="utf-8")
+    with pytest.raises(s.ElbaError, match="allow_duplicate"):
+        s.elba_create_bill("C1", [{"name": "x", "price": 100}], with_nds=True, nds_rate="nds20")
+    # одинаковые суммы к оплате на границе полкопейки дают один ключ
+    a = s._payable([{"price": 8.75, "quantity": 1, "ndsRate": "nds22"}], True, False)
+    b = s._payable([{"price": 21.35, "quantity": 0.5, "ndsRate": "nds22"}], True, True)
+    assert a == b == 10.68
+
+
+def test_from_bill_without_bank_and_several_accounts(env):
+    s, f, _ = env
+    s.elba_create_bill("C1", ITEM)
+    f.bills["B1"]["bankAccountId"] = None
+    real = s._request
+
+    def two(method, path, body=None, query=None):
+        if path.endswith("/bank-accounts"):
+            return 200, {"bankAccounts": [{"id": "A1", "closed": False}, {"id": "A2", "closed": False}]}
+        return real(method, path, body, query)
+
+    s._request = two
+    with pytest.raises(s.ElbaError, match="не указан банковский счёт"):
+        s.elba_act_from_bill("B1")
+    assert not f.posts
