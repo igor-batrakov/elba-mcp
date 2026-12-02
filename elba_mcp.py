@@ -43,7 +43,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import StrictFloat, StrictInt  # pydantic — основа mcp SDK, отдельной зависимостью не объявлен
 
-__version__ = "0.1.2"  # единственное место версии: pyproject.toml читает её отсюда
+__version__ = "0.1.3"  # единственное место версии: pyproject.toml читает её отсюда
 
 BASE = "https://elba-api.kontur.ru/v1"
 HERE = Path(__file__).resolve().parent
