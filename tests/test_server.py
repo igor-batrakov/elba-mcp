@@ -1360,3 +1360,10 @@ def test_unexpected_exception_text_reaches_mcp_client(env):
     s._request = lambda *a, **k: (200, None)  # пустой ответ — TypeError в инструменте-обновлении
     msg = anyio.run(call, "elba_track_bill", {"bill_id": "B1"})
     assert "не записаться в журнал" in msg and "документ мог создаться" not in msg
+
+    def put_fails(method, *a, **k):
+        raise RuntimeError("сбой PUT")
+
+    s._request = put_fails
+    msg = anyio.run(call, "elba_link_publish", {"link_id": "L1", "published": False})
+    assert "публикация ссылки могла измениться" in msg and "документ мог создаться" not in msg

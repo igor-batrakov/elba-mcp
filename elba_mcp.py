@@ -801,7 +801,7 @@ def elba_get_bill(bill_id: str) -> dict:
     return bill
 
 
-@_tool(_UPDATE, hint="счёт мог не записаться в журнал, проверьте elba_report(number=...)")
+@_tool(_UPDATE, hint="счёт или project могли не записаться в журнал — повторите вызов, он идемпотентен")
 def elba_track_bill(bill_id: str, project: str | None = None) -> dict:
     """Добавить в журнал счёт, выставленный не через этот сервер (в Эльбе вручную или до появления журнала).
     Этим же инструментом можно обновить project у уже отслеживаемого счёта."""
