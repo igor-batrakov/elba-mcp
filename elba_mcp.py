@@ -38,7 +38,7 @@ except ImportError:  # Windows
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import StrictFloat, StrictInt
+from pydantic import StrictFloat, StrictInt  # pydantic — основа mcp SDK, отдельной зависимостью не объявлен
 
 __version__ = "0.1.2"  # единственное место версии: pyproject.toml читает её отсюда
 
@@ -303,15 +303,19 @@ def _resolve_placeholders(
     return resolved
 
 
-def _templates(org: str) -> list[dict]:
-    """Все шаблоны организации, постранично."""
-    out, limit = [], 100
+def _templates(org: str):
+    """Шаблоны организации, постранично и лениво: поиск по id не ждёт следующих страниц."""
+    offset, limit = 0, 100
     while True:
-        page = _request("GET", f"/organizations/{org}/document-templates",
-                        query={"offset": len(out), "limit": limit})[1].get("documentTemplates") or []
-        out += page
+        res = _request("GET", f"/organizations/{org}/document-templates",
+                       query={"offset": offset, "limit": limit})[1]
+        page = res.get("documentTemplates") if isinstance(res, dict) else None
+        if not isinstance(page, list):
+            raise ElbaError(f"неожиданный ответ Эльбы на список шаблонов: {str(res)[:300]}")
+        yield from page
         if len(page) < limit:
-            return out
+            return
+        offset += limit
 
 
 def _ensure_state_dir() -> None:
@@ -463,6 +467,8 @@ def _fetch_bill(bill_id: str) -> dict:
             for p in bill["placeholderItems"]
             if isinstance(p, dict) and (p.get("formatName") or p.get("name"))
         }
+        if len(bill["placeholders"]) < len(bill["placeholderItems"]):
+            bill["placeholdersWarning"] = "Эльба вернула теги без имени — сверьте теги счёта по ссылке"
     return bill
 
 
@@ -604,8 +610,9 @@ def elba_organizations() -> dict:
 def elba_templates() -> list[dict]:
     """Шаблоны документов (счета, акты, договоры) и их теги (placeholders) — id для template_id в счетах и актах.
     У тега, заданного в ELBA_PLACEHOLDERS, есть "default" — значение, которое подставится, если тег не передать."""
-    templates = _templates(_org())
-    defaults = _default_placeholders()
+    templates = list(_templates(_org()))
+    # ELBA_PLACEHOLDERS читается, только если есть теги: опечатка в нём не мешает выбрать шаблон без тегов
+    defaults = _default_placeholders() if any(t.get("placeholders") for t in templates) else {}
     for t in templates:
         for p in t.get("placeholders") or []:
             if isinstance(p, dict) and p.get("name") in defaults:

@@ -1305,4 +1305,32 @@ def test_malformed_placeholder_readback_keeps_bill(env):
     s, f, _ = env
     s.elba_create_bill("C1", ITEM, template_id="T1")
     f.bills["B1"]["placeholderItems"] = [None, {"name": "Тег", "value": "1"}]
-    assert s.elba_get_bill("B1")["placeholders"] == {"Тег": "1"}
+    got = s.elba_get_bill("B1")
+    assert got["placeholders"] == {"Тег": "1"} and "placeholdersWarning" in got
+
+
+def test_template_lookup_lazy_and_bad_list(env, monkeypatch):
+    s, f, _ = env
+    for i in range(100):
+        f.templates[f"X{i}"] = {"id": f"X{i}", "name": "x", "placeholders": []}
+    real = s._request
+    calls = []
+
+    def req(method, path, body=None, query=None):
+        if path.endswith("/document-templates"):
+            calls.append(query["offset"])
+            if query["offset"]:
+                raise s.ElbaError("сбой второй страницы")
+        return real(method, path, body, query)
+
+    s._request = req
+    s.elba_create_bill("C1", ITEM, template_id="X5")  # шаблон на первой странице — вторая не нужна
+    assert calls == [0]
+    # кривой ELBA_PLACEHOLDERS не мешает списку шаблонов без тегов
+    monkeypatch.setenv("ELBA_PLACEHOLDERS", "{не json")
+    s._request = real
+    assert len(s.elba_templates()) == 102
+    # ответ без documentTemplates — ошибка, а не пустой список
+    s._request = lambda *a, **k: (200, {})
+    with pytest.raises(s.ElbaError, match="неожиданный ответ"):
+        s.elba_templates()
