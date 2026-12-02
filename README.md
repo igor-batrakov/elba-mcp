@@ -53,7 +53,7 @@ Claude Desktop и другие клиенты с JSON-настройкой:
 | Инструмент | Что делает |
 |---|---|
 | `elba_organizations` | организации и банковские счета |
-| `elba_templates` | шаблоны документов и их теги (`placeholders`) — `template_id` для счёта и акта |
+| `elba_templates` | шаблоны документов и их теги (`placeholders`, у заданных в `ELBA_PLACEHOLDERS` — `default`) — `template_id` для счёта и акта |
 | `elba_find_contractor` | поиск клиента по ИНН или названию |
 | `elba_lookup_inn` | реквизиты организации или ИП по ИНН из ЕГРЮЛ/ЕГРИП ФНС (без ключа) |
 | `elba_get_contractor`, `elba_create_contractor` | карточка клиента, новый клиент (с проверкой дубля по ИНН) |

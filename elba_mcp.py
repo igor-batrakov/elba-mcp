@@ -38,6 +38,7 @@ except ImportError:  # Windows
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import StrictFloat, StrictInt
 
 __version__ = "0.1.2"  # единственное место версии: pyproject.toml читает её отсюда
 
@@ -48,7 +49,7 @@ DUP_DAYS = 7  # тот же клиент и та же сумма за недел
 NdsRate = Literal["withoutNds", "nds0", "nds5", "nds7", "nds10", "nds20", "nds22"]
 ProductType = Literal["service", "product"]
 BillStatus = Literal["notPaid", "paid", "partiallyPaid", "rejected", "overdue"]
-PlaceholderValue = str | int | float
+PlaceholderValue = str | StrictInt | StrictFloat  # не int/float: Pydantic превратил бы true в 1
 
 
 class BillItem(TypedDict):
@@ -263,8 +264,7 @@ def _resolve_placeholders(
         return None
     # Теги — из списка шаблонов: GET document-templates/{id} на системный шаблон «Счёт» отвечает 404,
     # хотя список его отдаёт и Эльба сама ставит его в счета.
-    templates = _request("GET", f"/organizations/{org}/document-templates", query={"offset": 0, "limit": 100})[1]
-    tpl = next((t for t in templates.get("documentTemplates") or [] if t.get("id") == template_id), None)
+    tpl = next((t for t in _templates(org) if t.get("id") == template_id), None)
     if tpl is None:
         raise ElbaError(f"шаблона {template_id} нет в списке шаблонов организации (elba_templates)")
     tpl_tags = list(dict.fromkeys(p["name"] for p in (tpl.get("placeholders") or []) if p.get("name")))
@@ -301,6 +301,17 @@ def _resolve_placeholders(
         raise ElbaError(f"не заполнены теги шаблона {template_id}: {missing}. "
                         "Передайте их в placeholders или задайте в ELBA_PLACEHOLDERS")
     return resolved
+
+
+def _templates(org: str) -> list[dict]:
+    """Все шаблоны организации, постранично."""
+    out, limit = [], 100
+    while True:
+        page = _request("GET", f"/organizations/{org}/document-templates",
+                        query={"offset": len(out), "limit": limit})[1].get("documentTemplates") or []
+        out += page
+        if len(page) < limit:
+            return out
 
 
 def _ensure_state_dir() -> None:
@@ -450,7 +461,7 @@ def _fetch_bill(bill_id: str) -> dict:
         bill["placeholders"] = {
             p.get("formatName") or p.get("name"): p.get("value")
             for p in bill["placeholderItems"]
-            if p.get("formatName") or p.get("name")
+            if isinstance(p, dict) and (p.get("formatName") or p.get("name"))
         }
     return bill
 
@@ -591,9 +602,15 @@ def elba_organizations() -> dict:
 
 @mcp.tool(annotations=_READ)
 def elba_templates() -> list[dict]:
-    """Шаблоны документов (счета, акты, договоры) и их теги (placeholders) — id для template_id в счетах и актах."""
-    _, res = _request("GET", f"/organizations/{_org()}/document-templates", query={"offset": 0, "limit": 100})
-    return res["documentTemplates"]
+    """Шаблоны документов (счета, акты, договоры) и их теги (placeholders) — id для template_id в счетах и актах.
+    У тега, заданного в ELBA_PLACEHOLDERS, есть "default" — значение, которое подставится, если тег не передать."""
+    templates = _templates(_org())
+    defaults = _default_placeholders()
+    for t in templates:
+        for p in t.get("placeholders") or []:
+            if isinstance(p, dict) and p.get("name") in defaults:
+                p["default"] = defaults[p["name"]]
+    return templates
 
 
 @mcp.tool(annotations=_READ)
@@ -1224,9 +1241,10 @@ def elba_invoice(client: str, work: str, amount: str) -> str:
 
 1. Найди клиента: elba_find_contractor по ИНН, иначе по названию; несколько совпадений — спроси, какой.
    Клиента нет — elba_lookup_inn по ИНН, покажи реквизиты и после подтверждения elba_create_contractor.
-2. Шаблон — elba_templates (там же видны placeholders шаблона); неясно, какой подходит, — спроси.
+2. Шаблон — elba_templates (там же теги шаблона и их default); неясно, какой подходит, — спроси.
 3. До создания покажи клиента, позиции, сумму, НДС, дату, шаблон и значения его тегов (если есть) и дождись подтверждения.
-4. elba_create_bill с project (сайт или проект клиента); сверь номер и total с суммой.
+4. elba_create_bill с project (сайт или проект клиента) и всеми подтверждёнными тегами в placeholders — явно,
+   не полагаясь на default; сверь номер, total и placeholders в ответе с подтверждённым.
 5. elba_document_link — ссылка для клиента.
 6. Письмо со ссылкой — только черновиком, если есть почтовый инструмент; сам не отправляй.
    Адрес — из elba_get_contractor."""
@@ -1240,8 +1258,9 @@ def elba_close_work(bill: str, document: str = "акт") -> str:
 1. Найди счёт: elba_report(number=...) по номеру (или elba_get_bill по id); нет в журнале — спроси id и добавь elba_track_bill.
 2. elba_get_bill: не оплачен — предупреди об этом.
 3. До создания покажи клиента, позиции, сумму, основание (счёт № от), дату документа (по умолчанию сегодня),
-   шаблон и значения его тегов (если есть) и дождись подтверждения — всегда, даже если счёт оплачен.
-4. Акт — elba_act_from_bill, УПД — elba_upd_from_bill. Уже создан — второй не делай, скажи об этом.
+   шаблон и значения его тегов (если есть, default — в elba_templates) и дождись подтверждения — всегда,
+   даже если счёт оплачен.
+4. Акт — elba_act_from_bill (подтверждённые теги — явно в placeholders), УПД — elba_upd_from_bill. Уже создан — второй не делай, скажи об этом.
 5. elba_document_link на новый документ.
 6. Письмо со ссылкой — только черновиком, сам не отправляй."""
 

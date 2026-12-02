@@ -44,7 +44,8 @@ class Fake:
         if method == "GET" and p == "/bank-accounts":
             return 200, {"bankAccounts": [{"id": "ACC", "closed": False}]}
         if method == "GET" and p == "/document-templates":
-            return 200, {"documentTemplates": list(self.templates.values())}
+            tpls = list(self.templates.values())
+            return 200, {"documentTemplates": tpls[query["offset"]:query["offset"] + query["limit"]]}
         if method == "POST" and p == "/contractors/search":
             flt = body["filter"]
             matched = [c for c in self.contractors
@@ -1267,3 +1268,41 @@ def test_elba_error_text_reaches_mcp_client(env):
 
     msg = anyio.run(call)
     assert "нет в списке шаблонов" in msg
+
+
+def test_templates_paged_and_show_defaults(env, monkeypatch):
+    s, f, _ = env
+    tag = "Срок действия счета в днях"
+    for i in range(150):
+        f.templates[f"X{i}"] = {"id": f"X{i}", "name": "x", "placeholders": []}
+    f.templates["LATE"] = {"id": "LATE", "name": "Оферта", "placeholders": [{"name": tag}]}
+    monkeypatch.setenv("ELBA_PLACEHOLDERS", json.dumps({tag: 30}))
+    listed = s.elba_templates()
+    assert len(listed) == 153
+    assert listed[-1]["placeholders"] == [{"name": tag, "default": "30"}]
+    # шаблон за первой сотней находится
+    assert s.elba_create_bill("C1", ITEM, template_id="LATE")["placeholders"] == {tag: "30"}
+
+
+def test_bool_placeholder_rejected_through_mcp(env):
+    import anyio
+    s, f, _ = env
+    tag = "Срок действия счета в днях"
+    f.templates["T_DAYS"] = {"id": "T_DAYS", "name": "Оферта", "placeholders": [{"name": tag}]}
+
+    async def call():
+        try:
+            await s.mcp.call_tool("elba_create_bill", {"contractor_id": "C1", "items": ITEM,
+                                                       "template_id": "T_DAYS", "placeholders": {tag: True}})
+        except Exception as e:
+            return str(e)
+
+    assert anyio.run(call)  # отказ
+    assert not f.bills
+
+
+def test_malformed_placeholder_readback_keeps_bill(env):
+    s, f, _ = env
+    s.elba_create_bill("C1", ITEM, template_id="T1")
+    f.bills["B1"]["placeholderItems"] = [None, {"name": "Тег", "value": "1"}]
+    assert s.elba_get_bill("B1")["placeholders"] == {"Тег": "1"}
