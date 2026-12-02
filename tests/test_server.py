@@ -1307,6 +1307,11 @@ def test_malformed_placeholder_readback_keeps_bill(env):
     f.bills["B1"]["placeholderItems"] = [None, {"name": "Тег", "value": "1"}]
     got = s.elba_get_bill("B1")
     assert got["placeholders"] == {"Тег": "1"} and "placeholdersWarning" in got
+    f.bills["B1"]["placeholderItems"] = [{"name": "Тег", "value": "1"}, {"name": "Тег", "value": "2"}]
+    warn = s.elba_get_bill("B1")["placeholdersWarning"]
+    assert "одно имя" in warn and "без имени" not in warn
+    f.bills["B1"]["placeholderItems"] = [{"name": "Тег", "value": "1"}]
+    assert "placeholdersWarning" not in s.elba_get_bill("B1")
 
 
 def test_template_lookup_lazy_and_bad_list(env, monkeypatch):
@@ -1352,3 +1357,6 @@ def test_unexpected_exception_text_reaches_mcp_client(env):
     assert "KeyError" in msg and "contractors" in msg and "документ мог создаться" not in msg
     msg = anyio.run(call, "elba_create_contractor", {"name": "ООО Тест", "inn": "7700000031"})
     assert "документ мог создаться" in msg
+    s._request = lambda *a, **k: (200, None)  # пустой ответ — TypeError в инструменте-обновлении
+    msg = anyio.run(call, "elba_track_bill", {"bill_id": "B1"})
+    assert "могло частично примениться" in msg and "документ мог создаться" not in msg

@@ -467,8 +467,14 @@ def _fetch_bill(bill_id: str) -> dict:
             for p in bill["placeholderItems"]
             if isinstance(p, dict) and (p.get("formatName") or p.get("name"))
         }
-        if len(bill["placeholders"]) < len(bill["placeholderItems"]):
-            bill["placeholdersWarning"] = "Эльба вернула теги без имени — сверьте теги счёта по ссылке"
+        named = [p.get("formatName") or p.get("name") for p in bill["placeholderItems"] if isinstance(p, dict)]
+        warn = []
+        if len([n for n in named if n]) < len(bill["placeholderItems"]):
+            warn.append("Эльба вернула теги без имени")
+        if len(set(filter(None, named))) < len(list(filter(None, named))):
+            warn.append("у нескольких тегов одно имя — в placeholders только последний")
+        if warn:
+            bill["placeholdersWarning"] = "; ".join(warn) + " — сверьте теги счёта по ссылке"
     return bill
 
 
@@ -606,7 +612,12 @@ def _tool(annotations: ToolAnnotations):
             except ElbaError:
                 raise
             except Exception as e:
-                hint = "" if annotations.read_only_hint else " — документ мог создаться, проверьте в Эльбе перед повтором"
+                if annotations.read_only_hint:
+                    hint = ""
+                elif annotations.idempotent_hint:  # _UPDATE: журнал, публикация ссылки
+                    hint = " — изменение могло частично примениться, проверьте результат в Эльбе"
+                else:
+                    hint = " — документ мог создаться, проверьте в Эльбе перед повтором"
                 raise ElbaError(f"неожиданный ответ или сбой: {type(e).__name__}: {e}{hint}") from e
         mcp.tool(annotations=annotations)(wrapper)
         return fn
