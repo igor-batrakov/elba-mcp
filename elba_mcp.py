@@ -168,13 +168,23 @@ def _sums_with_nds(with_nds: bool, sums_with_nds: bool | None) -> bool | None:
     return sums_with_nds if with_nds else None
 
 
+def _open_accounts(org: str) -> list[dict]:
+    """Открытые банковские счета организации, все страницы."""
+    out, offset, limit = [], 0, 100
+    while True:
+        page = _request("GET", f"/organizations/{org}/bank-accounts", query={"offset": offset, "limit": limit})[1]["bankAccounts"]
+        out += [a for a in page if not a["closed"]]
+        if len(page) < limit:
+            return out
+        offset += limit
+
+
 def _bank_account(org: str, given: str | None) -> str | None:
     """Явно заданный или единственный открытый счёт. Без открытых — None, решает Эльба;
     при нескольких — ошибка: молча подставленный основной может оказаться не тем, куда ждут оплату."""
     if given:
         return given
-    _, res = _request("GET", f"/organizations/{org}/bank-accounts", query={"offset": 0, "limit": 100})
-    opened = [a for a in res["bankAccounts"] if not a["closed"]]
+    opened = _open_accounts(org)
     if len(opened) > 1:
         raise ElbaError(f"открытых банковских счетов {len(opened)}, укажите bank_account_id: {opened}")
     return opened[0]["id"] if opened else None
@@ -784,14 +794,15 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
     sums = _sums_with_nds(with_nds, sums_with_nds)
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
     requested = _payable(rows, with_nds, sums)
-    net = _payable(rows, False, None)  # без НДС сверху — так requested считался до 0.1.3
+    # до 0.1.3 requested = round(float price × quantity) — без НДС сверху и с округлением float
+    legacy = (_payable(rows, False, None), round(sum(float(r["price"]) * float(r["quantity"]) for r in rows), 2))
     if not allow_duplicate:
         with _journal(write=False) as j:
             dups = [
                 {"id": bid, **e} for bid, e in j["bills"].items()
                 if e.get("contractorId") == contractor_id
                 # старые записи: совпадение с любой из сумм — лишний вопрос лучше молча созданного дубля
-                and e.get("requested", e.get("total")) in ((requested,) if e.get("requestedPayable") else (requested, net))
+                and e.get("requested", e.get("total")) in ((requested,) if e.get("requestedPayable") else (requested, *legacy))
                 and e.get("date")
                 and abs((date.fromisoformat(bill_date) - date.fromisoformat(e["date"])).days) <= DUP_DAYS
             ]
@@ -818,7 +829,8 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
         out = {"id": res["id"], "created": True,
                "warning": f"счёт создан, но не прочитан — не создавайте заново, проверьте elba_get_bill: {e}"}
     try:
-        _track({"contractorId": contractor_id, "date": bill_date, **out}, project, requested=requested)
+        _track({"contractorId": contractor_id, "date": bill_date, **out}, project,
+               requested=requested, requestedPayable=True)
     except Exception as e:
         out["journalWarning"] = f"счёт создан, но не записан в журнал ({e}) — добавьте elba_track_bill"
     return out
@@ -1068,8 +1080,7 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
 
 def _no_bank_in_bill(org: str, bill: dict) -> None:
     """В счёте нет банковского счёта: при одном открытом Эльба поставит его же, при нескольких — не угадывать."""
-    _, res = _request("GET", f"/organizations/{org}/bank-accounts", query={"offset": 0, "limit": 100})
-    opened = [a for a in res["bankAccounts"] if not a["closed"]]
+    opened = _open_accounts(org)
     if len(opened) > 1:
         raise ElbaError(f"в счёте {bill.get('number')} не указан банковский счёт, а открытых {len(opened)} — "
                         "укажите его в счёте в Эльбе или создайте документ elba_create_act / elba_create_upd")

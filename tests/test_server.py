@@ -1518,6 +1518,31 @@ def test_duplicate_legacy_entry_and_rounding(env, tmp_path):
     a = s._payable([{"price": 8.75, "quantity": 1, "ndsRate": "nds22"}], True, False)
     b = s._payable([{"price": 21.35, "quantity": 0.5, "ndsRate": "nds22"}], True, True)
     assert a == b == 10.68
+    # запись до 0.1.3 со старым округлением float: 5.35 × 0.5 хранилось как 2.67
+    s.elba_create_bill("C2", [{"name": "y", "price": 5.35, "quantity": 0.5}])
+    j = json.loads(path.read_text(encoding="utf-8"))
+    bid = next(b for b, e in j["bills"].items() if e["contractorId"] == "C2")
+    j["bills"][bid].update(requested=2.67)
+    j["bills"][bid].pop("requestedPayable")
+    path.write_text(json.dumps(j), encoding="utf-8")
+    with pytest.raises(s.ElbaError, match="allow_duplicate"):
+        s.elba_create_bill("C2", [{"name": "y", "price": 5.35, "quantity": 0.5}])
+
+
+def test_readback_failure_marks_payable(env):
+    s, f, _ = env
+    real = s._request
+
+    def get_fails(method, path, body=None, query=None):
+        if method == "GET" and "/bills/" in path:
+            raise s.ElbaError("HTTP 503")
+        return real(method, path, body, query)
+
+    s._request = get_fails
+    s.elba_create_bill("C1", [{"name": "x", "price": 100}])
+    assert s._tracked("B1")["requestedPayable"] is True
+    s.elba_create_bill("C1", [{"name": "x", "price": 100}], with_nds=True, nds_rate="nds20")  # к оплате 120 — не дубль
+    assert len(f.bills) == 2
 
 
 def test_from_bill_without_bank_and_several_accounts(env):
@@ -1527,8 +1552,11 @@ def test_from_bill_without_bank_and_several_accounts(env):
     real = s._request
 
     def two(method, path, body=None, query=None):
-        if path.endswith("/bank-accounts"):
-            return 200, {"bankAccounts": [{"id": "A1", "closed": False}, {"id": "A2", "closed": False}]}
+        if path.endswith("/bank-accounts"):  # второй открытый — на второй странице
+            if query["offset"] == 0:
+                return 200, {"bankAccounts": [{"id": "A1", "closed": False}]
+                             + [{"id": f"Z{i}", "closed": True} for i in range(99)]}
+            return 200, {"bankAccounts": [{"id": "A2", "closed": False}]}
         return real(method, path, body, query)
 
     s._request = two
