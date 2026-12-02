@@ -69,7 +69,7 @@ class Fake:
             bill = {
                 "id": bid, "number": str(100 + self.n), "date": body["date"] + "T00:00:00",
                 "contractorId": body["contractorId"], "bankAccountId": body.get("bankAccountId"),
-                "withNDS": body["withNDS"], "status": "notPaid", "sumsWithNds": False, "withDiscount": False,
+                "withNDS": body["withNDS"], "status": "notPaid", "sumsWithNds": body.get("sumsWithNDS", False), "withDiscount": False,
                 "templateId": body.get("templateId"),
                 "warehouseItems": [{**r, "sum": r["price"] * r["quantity"], "ndsRate": r.get("ndsRate", "withoutNds")}
                                    for r in body["warehouseItems"]],
@@ -254,12 +254,12 @@ def test_items_validation_and_nds_required(env):
     # в elba_repeat_bill невалидная nds_rate=0 на позиции не заменяется ставкой образца
     with pytest.raises(s.ElbaError, match="nds_rate"):
         s.elba_repeat_bill(r1["id"], bill_date="2026-12-01", items=[{"name": "x", "price": 100, "nds_rate": 0}])
-    r2 = s.elba_create_bill("C2", [{"name": "Услуга", "price": 1000, "nds_rate": "nds7"}], with_nds=True)
-    assert f.bills[r2["id"]]["warehouseItems"][0]["ndsRate"] == "nds7"
+    r2 = s.elba_create_bill("C2", [{"name": "Услуга", "price": 1000, "nds_rate": "nds10"}], with_nds=True)
+    assert f.bills[r2["id"]]["warehouseItems"][0]["ndsRate"] == "nds10"
     s.elba_create_act("C1", ITEM, with_nds=True, nds_rate="nds5")
     assert f.posts[-1][1]["warehouseItems"][0]["ndsRate"] == "nds5"
-    s.elba_create_upd("C1", [{"name": "Услуга", "price": 1000, "nds_rate": "nds7"}], with_nds=True)
-    assert f.posts[-1][1]["warehouseItems"][0]["ndsRate"] == "nds7"
+    s.elba_create_upd("C1", [{"name": "Услуга", "price": 1000, "nds_rate": "nds10"}], with_nds=True)
+    assert f.posts[-1][1]["warehouseItems"][0]["ndsRate"] == "nds10"
 
 
 def test_create_contractor_dedup(env):
@@ -844,6 +844,7 @@ def test_report_edge_cases(env):
     s._request = down
     r = s.elba_report(contractor_id="C2")
     assert r["total"]["bills"] == 1 and r["total"]["unpaid"] is None and r["errors"]
+    assert r["total"]["billed"] is None  # сумма устаревшей строки могла измениться — не в итог
 
 
 def test_report_no_project_group_is_separate(env):
@@ -896,11 +897,10 @@ def test_repeat_bill(env):
     r = s.elba_repeat_bill("B1", bill_date="2026-11-02", items=[{"name": "Поддержка за ноябрь", "price": 7000}])
     assert f.bills[r["id"]]["warehouseItems"][0]["productName"] == "Поддержка за ноябрь"
 
-    for change in ({"withDiscount": True}, {"sumsWithNds": True}):
-        f.bills["B1"].update(change)
-        with pytest.raises(s.ElbaError, match="скидка"):
-            s.elba_repeat_bill("B1", bill_date="2026-12-01")
-        f.bills["B1"].update(withDiscount=False, sumsWithNds=False)
+    f.bills["B1"].update(withDiscount=True)
+    with pytest.raises(s.ElbaError, match="скидка"):
+        s.elba_repeat_bill("B1", bill_date="2026-12-01")
+    f.bills["B1"].update(withDiscount=False)
     f.bills["B1"]["warehouseItems"][0]["discount"] = 10
     with pytest.raises(s.ElbaError, match="скидка"):
         s.elba_repeat_bill("B1", bill_date="2026-12-01")
@@ -1367,3 +1367,118 @@ def test_unexpected_exception_text_reaches_mcp_client(env):
     s._request = put_fails
     msg = anyio.run(call, "elba_link_publish", {"link_id": "L1", "published": False})
     assert "публикация ссылки могла измениться" in msg and "документ мог создаться" not in msg
+
+
+def test_sums_with_nds(env):
+    s, f, _ = env
+    with pytest.raises(s.ElbaError, match="sums_with_nds"):
+        s.elba_create_bill("C1", ITEM, sums_with_nds=True)
+    assert not f.bills
+    r = s.elba_create_bill("C1", ITEM, with_nds=True, nds_rate="nds20", sums_with_nds=True)
+    assert f.bills[r["id"]]["sumsWithNds"] is True
+    # повтор наследует «в том числе» и при явных items
+    rep = s.elba_repeat_bill(r["id"], bill_date="2027-01-01", items=[{"name": "Январь", "price": 120000}])
+    assert f.bills[rep["id"]]["sumsWithNds"] is True
+    # null у образца не превращается в false
+    f.bills[r["id"]]["sumsWithNds"] = None
+    s.elba_repeat_bill(r["id"], bill_date="2027-02-01", allow_duplicate=True)
+    assert f.bills["B3"]["sumsWithNds"] is False  # Fake: поле не передано — значение Эльбы по умолчанию
+    s.elba_create_act("C1", ITEM, with_nds=True, nds_rate="nds20", sums_with_nds=True)
+    assert f.posts[-1][1]["sumsWithNDS"] is True
+    s.elba_create_upd("C1", ITEM, with_nds=True, nds_rate="nds20")
+    assert f.posts[-1][1]["sumsWithNDS"] is False  # явное «НДС сверху»
+    with pytest.raises(s.ElbaError, match="sums_with_nds"):
+        s.elba_create_upd("C1", ITEM, sums_with_nds=True)
+
+
+def test_api_key_never_in_error(tmp_path, monkeypatch):
+    s = load()  # настоящий _request, без Fake; сеть не нужна — ключ отклоняется до запроса
+    s.HERE = tmp_path
+    for bad in ("SECRETVALUE\nkey", "SECRET VALUE", "SECRETVALUEключ"):
+        monkeypatch.setenv("ELBA_API_KEY", bad)
+        with pytest.raises(s.ElbaError) as e:
+            s._request("GET", "/organizations")
+        assert "SECRET" not in str(e.value)
+    # хвостовой перевод строки от копирования просто срезается
+    monkeypatch.setenv("ELBA_API_KEY", "SECRETVALUE\n")
+    monkeypatch.setattr(s.urllib.request, "urlopen", lambda req, timeout: (_ for _ in ()).throw(OSError("нет сети")))
+    with pytest.raises(s.ElbaError, match="нет сети") as e:
+        s._request("GET", "/organizations")
+    assert "SECRET" not in str(e.value)
+
+
+def test_bill_readback_failure_keeps_id(env):
+    s, _, _ = env
+    real = s._request
+
+    def empty_get(method, path, body=None, query=None):
+        if method == "GET" and "/bills/" in path:
+            return 200, None  # пустое тело — TypeError в чтении
+        return real(method, path, body, query)
+
+    s._request = empty_get
+    out = s.elba_create_bill("C1", ITEM)
+    assert out["id"] == "B1" and "не создавайте заново" in out["warning"]
+    assert s._tracked("B1") is not None
+
+
+def test_bool_price_rejected_through_mcp(env):
+    import anyio
+    s, f, _ = env
+
+    async def call():
+        try:
+            await s.mcp.call_tool("elba_create_bill", {"contractor_id": "C1",
+                                                       "items": [{"name": "Услуга", "price": True}]})
+        except Exception as e:
+            return str(e)
+
+    assert anyio.run(call)
+    assert not f.bills
+
+
+def test_from_bill_guards(env):
+    s, f, _ = env
+    s.elba_create_bill("C1", ITEM)
+    f.bills["B1"]["status"] = "rejected"
+    with pytest.raises(s.ElbaError, match="отменён"):
+        s.elba_act_from_bill("B1")
+    with pytest.raises(s.ElbaError, match="отменён"):
+        s.elba_upd_from_bill("B1")
+    f.bills["B1"]["status"] = "notPaid"
+    f.bills["B1"]["warehouseItems"][0]["unitName"] = None
+    with pytest.raises(s.ElbaError, match="unitName"):
+        s.elba_act_from_bill("B1")
+    f.bills["B1"]["warehouseItems"][0]["unitName"] = "усл."
+    f.bills["B1"]["contractorId"] = None
+    with pytest.raises(s.ElbaError, match="нет контрагента"):
+        s.elba_act_from_bill("B1")
+    with pytest.raises(s.ElbaError, match="нет контрагента"):
+        s.elba_repeat_bill("B1", bill_date="2027-01-01")
+    assert not f.posts
+
+
+def test_template_type_and_blank_id(env):
+    s, f, _ = env
+    f.templates["T_ACT"] = {"id": "T_ACT", "name": "Акт", "documentType": "act", "placeholders": []}
+    with pytest.raises(s.ElbaError, match="для документов act"):
+        s.elba_create_bill("C1", ITEM, template_id="T_ACT")
+    r = s.elba_create_bill("C1", ITEM, template_id="  ")
+    assert f.bills[r["id"]]["templateId"] is None
+
+
+def test_find_contractor_strips(env):
+    s, _, _ = env
+    s.elba_create_contractor("ООО Гамма", inn="7700000030")
+    assert s.elba_find_contractor(inn=" 7700000030 ")[0]["name"] == "ООО Гамма"
+    with pytest.raises(s.ElbaError, match="укажите inn"):
+        s.elba_find_contractor(inn="  ")
+
+
+def test_cli_type_error_inside_tool_is_not_bad_args(env, monkeypatch):
+    s, _, _ = env
+    s._request = lambda *a, **k: (200, None)
+    with pytest.raises(AttributeError):  # сбой внутри инструмента — не SystemExit «неверные аргументы»
+        s._cli(["call", "elba_get_bill", '{"bill_id": "B1"}'])
+    with pytest.raises(SystemExit, match="неверные аргументы"):
+        s._cli(["call", "elba_get_bill", '{"bill": "B1"}'])

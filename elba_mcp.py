@@ -14,6 +14,8 @@
 """
 
 import functools
+import http.client
+import inspect
 import json
 import math
 import os
@@ -46,7 +48,7 @@ BASE = "https://elba-api.kontur.ru/v1"
 HERE = Path(__file__).resolve().parent
 DUP_DAYS = 7  # тот же клиент и та же сумма за неделю — почти наверняка повтор, а не новый счёт
 
-NdsRate = Literal["withoutNds", "nds0", "nds5", "nds7", "nds10", "nds20", "nds22"]
+NdsRate = Literal["withoutNds", "nds0", "nds5", "nds10", "nds20", "nds22"]  # nds7 в API Эльбы нет
 ProductType = Literal["service", "product"]
 BillStatus = Literal["notPaid", "paid", "partiallyPaid", "rejected", "overdue"]
 PlaceholderValue = str | StrictInt | StrictFloat  # не int/float: Pydantic превратил бы true в 1
@@ -55,8 +57,8 @@ PlaceholderValue = str | StrictInt | StrictFloat  # не int/float: Pydantic п�
 class BillItem(TypedDict):
     __pydantic_config__ = {"extra": "forbid"}  # noqa: RUF012
     name: str
-    price: float
-    quantity: NotRequired[float]
+    price: StrictInt | StrictFloat  # не float: Pydantic превратил бы true в 1.0
+    quantity: NotRequired[StrictInt | StrictFloat]
     unit: NotRequired[str]
     nds_rate: NotRequired[NdsRate]
 
@@ -93,9 +95,12 @@ STATE = Path(_env("ELBA_STATE_DIR") or Path.home() / ".local/state/elba-mcp")
 
 
 def _request(method: str, path: str, body: dict | None = None, query: dict | None = None):
-    key = _env("ELBA_API_KEY")
+    key = (_env("ELBA_API_KEY") or "").strip()
     if not key:
         raise ElbaError(f"нет ELBA_API_KEY ни в окружении, ни в {HERE / '.env'}")
+    if not all(33 <= ord(c) < 127 for c in key):
+        # urllib вывел бы значение заголовка, то есть ключ, в текст ошибки
+        raise ElbaError("ELBA_API_KEY содержит пробелы, переводы строк или не-ASCII символы — проверьте ключ")
     url = BASE + path
     if query:
         url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
@@ -112,7 +117,7 @@ def _request(method: str, path: str, body: dict | None = None, query: dict | Non
     except urllib.error.HTTPError as e:
         text = e.read().decode(errors="replace")[:1000]
         raise ElbaError(f"{method} {path}: HTTP {e.code} {text}") from None
-    except (OSError, ValueError) as e:  # сеть, тайм-аут, не-JSON в ответе
+    except (OSError, ValueError, http.client.HTTPException) as e:  # сеть, тайм-аут, обрыв, не-JSON
         hint = "" if method == "GET" else " — документ мог создаться, проверьте в Эльбе перед повтором"
         raise ElbaError(f"{method} {path}: {type(e).__name__} {e}{hint}") from None
 
@@ -141,6 +146,13 @@ def _wait_task(task: dict, timeout: float = 30) -> dict:
         if time.monotonic() > deadline:
             raise ElbaError(f"операция {task['id']} не завершилась за {timeout} с")
         time.sleep(1)
+
+
+def _sums_with_nds(with_nds: bool, sums_with_nds: bool | None) -> bool | None:
+    """sumsWithNDS для Эльбы: цена позиции уже включает НДС. Без with_nds — ошибка, а не тихий счёт без НДС."""
+    if sums_with_nds and not with_nds:
+        raise ElbaError("sums_with_nds=true без with_nds=true — включите with_nds или уберите sums_with_nds")
+    return sums_with_nds if with_nds else None
 
 
 def _bank_account(org: str, given: str | None) -> str | None:
@@ -251,6 +263,7 @@ def _resolve_placeholders(
     template_id: str | None,
     placeholders: dict[str, PlaceholderValue] | None,
     inherited: list[dict] | None = None,
+    doc_type: str | None = None,
 ) -> list[dict] | None:
     """Собрать и проверить placeholderItems для шаблона.
     Приоритет: явно переданные placeholders → унаследованные (elba_repeat_bill) → ELBA_PLACEHOLDERS.
@@ -267,6 +280,8 @@ def _resolve_placeholders(
     tpl = next((t for t in _templates(org) if t.get("id") == template_id), None)
     if tpl is None:
         raise ElbaError(f"шаблона {template_id} нет в списке шаблонов организации (elba_templates)")
+    if doc_type and tpl.get("documentType") and tpl["documentType"] != doc_type:
+        raise ElbaError(f"шаблон {template_id} «{tpl.get('name')}» — для документов {tpl['documentType']}, а не {doc_type}")
     tpl_tags = list(dict.fromkeys(p["name"] for p in (tpl.get("placeholders") or []) if p.get("name")))
     tpl_set = set(tpl_tags)
     extra = [k for k in given if k not in tpl_set]
@@ -591,7 +606,7 @@ def _sum(values: list) -> float | None:
 _INSTRUCTIONS = (
     "Контур.Эльба: через сервер выставляются настоящие финансовые документы клиентам.\n"
     "- Перед elba_create_contractor проверьте клиента по ИНН (elba_find_contractor); реквизиты по ИНН — elba_lookup_inn.\n"
-    "- До создания счёта, акта или УПД покажите пользователю клиента, позиции, сумму, НДС, дату, шаблон и значения тегов шаблона и дождитесь подтверждения.\n"
+    "- До создания счёта, акта или УПД покажите пользователю клиента, позиции, сумму, НДС (ставка; в том числе или сверху цены), дату, шаблон и значения тегов шаблона и дождитесь подтверждения.\n"
     "- При with_nds=true всегда явно указывайте nds_rate (общий или у каждой позиции).\n"
     "- Письма клиентам со ссылками создавайте только черновиками — не отправляйте сами."
 )
@@ -651,7 +666,7 @@ def elba_templates() -> list[dict]:
 @_tool(_READ)
 def elba_find_contractor(inn: str | None = None, name: str | None = None, kpp: str | None = None) -> list[dict]:
     """Найти контрагента в Эльбе по ИНН (надёжнее) и/или названию."""
-    flt = {k: v for k, v in {"inn": inn, "name": name, "kpp": kpp}.items() if v}
+    flt = {k: v.strip() for k, v in {"inn": inn, "name": name, "kpp": kpp}.items() if v and v.strip()}
     if not flt:
         raise ElbaError("укажите inn или name")
     code, res = _request("POST", f"/organizations/{_org()}/contractors/search", {"filter": flt, "limit": 50})
@@ -721,13 +736,15 @@ def elba_create_bill(
     placeholders: dict[str, PlaceholderValue] | None = None,
     project: str | None = None,
     allow_duplicate: bool = False,
+    sums_with_nds: bool = False,
 ) -> dict:
     """Выставить счёт клиенту.
 
     items — список {"name": "Название услуги", "price": 10000, "quantity": 1, "unit": "усл."};
     quantity и unit необязательны (1 и «усл.»).
-    with_nds — счёт с НДС; при with_nds=true укажите общий nds_rate (withoutNds, nds0, nds5, nds7, nds10,
+    with_nds — счёт с НДС; при with_nds=true укажите общий nds_rate (withoutNds, nds0, nds5, nds10,
     nds20, nds22) или "nds_rate" у каждой позиции — ставка сама не подставляется.
+    sums_with_nds — цена уже включает НДС («в том числе»); по умолчанию false: НДС начисляется сверху цены.
     bill_date — ГГГГ-ММ-ДД, по умолчанию сегодня; number — по умолчанию следующий номер Эльбы.
     template_id — шаблон из elba_templates; сверьте его текст: шаблон-оферта может описывать не тот договор.
     placeholders — словарь {имя_тега: значение} для пользовательских тегов шаблона; значения по умолчанию
@@ -740,14 +757,17 @@ def elba_create_bill(
     """
     with _exclusive():
         return _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds_rate,
-                            bank_account_id, template_id, placeholders, project, allow_duplicate)
+                            bank_account_id, template_id, placeholders, project, allow_duplicate,
+                            sums_with_nds=sums_with_nds)
 
 
 def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds_rate,
                  bank_account_id, template_id, placeholders, project, allow_duplicate,
-                 inherited_placeholders: list[dict] | None = None) -> dict:
+                 inherited_placeholders: list[dict] | None = None, sums_with_nds: bool | None = None) -> dict:
     org = _org()
     bill_date = bill_date or date.today().isoformat()
+    template_id = (template_id or "").strip() or None
+    sums = _sums_with_nds(with_nds, sums_with_nds)
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
     requested = round(sum(float(r["price"]) * float(r["quantity"]) for r in rows), 2)
     if not allow_duplicate:
@@ -761,7 +781,7 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
             ]
         if dups:
             raise ElbaError(f"похожий счёт уже есть в журнале: {dups}. Если это не повтор — allow_duplicate=true")
-    ph_items = _resolve_placeholders(org, template_id, placeholders, inherited=inherited_placeholders)
+    ph_items = _resolve_placeholders(org, template_id, placeholders, inherited=inherited_placeholders, doc_type="bill")
     body = {
         "date": bill_date,
         "number": number,
@@ -771,13 +791,14 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
         "templateId": template_id,
         "placeholderItems": ph_items,
         "withNDS": with_nds,
+        "sumsWithNDS": sums,
         "warehouseItems": rows,
     }
     _, res = _request("POST", f"/organizations/{org}/bills", {k: v for k, v in body.items() if v is not None})
     # дальше счёт уже создан: никакая ошибка не должна скрыть его id, иначе повтор заведёт второй
     try:
         out = elba_get_bill(res["id"])
-    except ElbaError as e:
+    except Exception as e:  # не только ElbaError: пустой ответ, обрыв — id всё равно возвращается
         out = {"id": res["id"], "created": True,
                "warning": f"счёт создан, но не прочитан — не создавайте заново, проверьте elba_get_bill: {e}"}
     try:
@@ -887,7 +908,9 @@ def elba_report(
     rows.sort(key=lambda r: r.get("date") or "")
 
     def summary(part: list[dict]) -> dict:
-        billed, paid = _sum([r.get("total") for r in part]), _sum([r["paid"] for r in part])
+        # сумма устаревшей строки (stale) могла измениться в Эльбе — итог неизвестен
+        billed = _sum([None if r.get("stale") else r.get("total") for r in part])
+        paid = _sum([r["paid"] for r in part])
         return {"bills": len(part), "billed": billed, "paid": paid,
                 "unpaid": round(billed - paid, 2) if billed is not None and paid is not None else None,
                 "withAct": sum(1 for r in part if r.get("act")), "withUpd": sum(1 for r in part if r.get("upd"))}
@@ -901,7 +924,7 @@ def elba_report(
     }
 
 
-@_tool(_CREATE)
+@_tool(_CREATE, hint="отметка ленты оплат не сдвинулась — повторите вызов")
 def elba_payment_news() -> dict:
     """Оплаты по счетам с прошлой проверки (лента новостей Эльбы): счёт, статус, сумма счёта и сколько пришло.
     Обновляет статусы в журнале. Первый вызов только ставит отметку в конец ленты — история не выводится."""
@@ -956,16 +979,20 @@ def elba_create_act(
     bank_account_id: str | None = None,
     template_id: str | None = None,
     placeholders: dict[str, PlaceholderValue] | None = None,
+    sums_with_nds: bool = False,
 ) -> dict:
     """Создать акт выполненных работ. items — как в elba_create_bill.
-    При with_nds=true укажите общий nds_rate или "nds_rate" у каждой позиции — ставка сама не подставляется.
+    При with_nds=true укажите общий nds_rate или "nds_rate" у каждой позиции — ставка сама не подставляется;
+    sums_with_nds — как в elba_create_bill (по умолчанию НДС сверху цены).
     Основание (например «Счёт», номер и дата счёта) — reason_name, reason_number, reason_date.
     bank_account_id — как в elba_create_bill. template_id — шаблон акта из elba_templates.
     placeholders — значения тегов шаблона (дефолты из ELBA_PLACEHOLDERS; незаполненный или лишний тег — ошибка).
     Акт по выставленному счёту проще сделать elba_act_from_bill."""
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
+    sums = _sums_with_nds(with_nds, sums_with_nds)
     org = _org()
-    ph_items = _resolve_placeholders(org, template_id, placeholders)
+    template_id = (template_id or "").strip() or None
+    ph_items = _resolve_placeholders(org, template_id, placeholders, doc_type="act")
     body = {
         "date": act_date or date.today().isoformat(),
         "number": number,
@@ -974,6 +1001,7 @@ def elba_create_act(
         "templateId": template_id,
         "placeholderItems": ph_items,
         "withNDS": with_nds,
+        "sumsWithNDS": sums,
         "reasonName": reason_name,
         "reasonNumber": reason_number,
         "reasonDate": reason_date,
@@ -988,7 +1016,17 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
     if entry and entry.get(kind) and not allow_duplicate:
         raise ElbaError(f"по счёту {entry.get('number')} уже создан документ {entry[kind]}. "
                         "Если нужен второй — allow_duplicate=true")
-    bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}")[1]
+    org = _org()
+    bill = _request("GET", f"/organizations/{org}/bills/{bill_id}")[1]
+    if bill.get("status") == "rejected":
+        raise ElbaError(f"счёт {bill.get('number') or bill_id} отменён — закрывающий документ по нему не создаётся")
+    if not bill.get("contractorId"):
+        raise ElbaError(f"в счёте {bill.get('number') or bill_id} нет контрагента — укажите его в Эльбе")
+    # Эльба отдаёт эти поля nullable; без них документ вышел бы без цены или единицы
+    need = ("productName", "unitName", "quantity", "price") + (("ndsRate",) if bill.get("withNDS") else ())
+    if any(i.get(k) is None for i in bill.get("warehouseItems") or [] for k in need):
+        raise ElbaError(f"Эльба вернула позиции счёта без {', '.join(need)} — создайте документ "
+                        "elba_create_act / elba_create_upd с явными позициями")
     items = [{k: v for k, v in {
         "productName": i.get("productName"),
         "unitName": i.get("unitName"),
@@ -1001,7 +1039,7 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
         raise ElbaError(f"в счёте {bill_id} нет позиций")
     body = {
         "contractorId": bill.get("contractorId"),
-        "bankAccountId": bill.get("bankAccountId"),
+        "bankAccountId": _bank_account(org, bill.get("bankAccountId")),
         "sumsWithNDS": bill.get("sumsWithNds"),
         "withDiscount": bill.get("withDiscount"),
         "reasonName": "Счёт",
@@ -1036,7 +1074,8 @@ def elba_act_from_bill(
     Второй акт по тому же счёту — только с allow_duplicate=true."""
     with _exclusive():
         bill, body = _from_bill(bill_id, "act", allow_duplicate)
-        ph_items = _resolve_placeholders(_org(), template_id, placeholders)
+        template_id = (template_id or "").strip() or None
+        ph_items = _resolve_placeholders(_org(), template_id, placeholders, doc_type="act")
         body.update(date=act_date or date.today().isoformat(), number=number,
                     templateId=template_id, placeholderItems=ph_items, withNDS=bill.get("withNDS"))
         return _post_from_bill(bill, "act", "acts", body)
@@ -1054,12 +1093,15 @@ def elba_create_upd(
     reason_number: str | None = None,
     reason_date: str | None = None,
     bank_account_id: str | None = None,
+    sums_with_nds: bool = False,
 ) -> dict:
     """Создать УПД. items — как в elba_create_bill, плюс "type": "service" (по умолчанию) или "product".
     with_nds — УПД со счётом-фактурой (статус 1), без — только передаточный документ (статус 2).
-    nds_rate — ставка при with_nds (общая или у каждой позиции): withoutNds, nds0, nds5, nds7, nds10, nds20, nds22.
+    nds_rate — ставка при with_nds (общая или у каждой позиции): withoutNds, nds0, nds5, nds10, nds20, nds22.
+    sums_with_nds — как в elba_create_bill (по умолчанию НДС сверху цены).
     УПД по выставленному счёту — elba_upd_from_bill."""
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate, upd=True)
+    sums = _sums_with_nds(with_nds, sums_with_nds)
     org = _org()
     body = {
         "date": upd_date or date.today().isoformat(),
@@ -1067,6 +1109,7 @@ def elba_create_upd(
         "status": "status1" if with_nds else "status2",
         "contractorId": contractor_id,
         "bankAccountId": _bank_account(org, bank_account_id),
+        "sumsWithNDS": sums,
         "reasonName": reason_name,
         "reasonNumber": reason_number,
         "reasonDate": reason_date,
@@ -1114,7 +1157,7 @@ def _link_keys(prefix: str) -> tuple[str, str, str]:
     return f"{prefix}Link", f"{prefix}LinkId", f"{prefix}LinkPublished"
 
 
-@_tool(_CREATE)
+@_tool(_CREATE, hint="ссылка могла создаться — повторный вызов создаст ещё одну")
 def elba_document_link(document_id: str, with_signatures: bool = True, qr_payment: bool = True) -> dict:
     """Публичная ссылка на счёт, акт или УПД — её отправляют клиенту, по ней документ открывается и скачивается в PDF.
     with_signatures — с печатью и подписью; qr_payment — оплата по QR (только для счетов).
@@ -1197,12 +1240,15 @@ def elba_repeat_bill(
     placeholders: dict[str, PlaceholderValue] | None = None,
     allow_duplicate: bool = False,
 ) -> dict:
-    """Новый счёт по образцу прошлого: тот же клиент, позиции, НДС, банковский счёт, шаблон, теги шаблона и проект.
+    """Новый счёт по образцу прошлого: тот же клиент, позиции, НДС (и «в том числе» или сверху), банковский счёт,
+    шаблон, теги шаблона и проект.
     items — заменить позиции (формат elba_create_bill). Без items позиции копируются — проверьте названия:
     в них может остаться прошлый месяц. placeholders — переопределить теги шаблона поверх тегов исходного счёта.
     bill_date — по умолчанию сегодня. Дубли ловятся как в elba_create_bill."""
     bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}")[1]
     src = bill.get("warehouseItems") or []
+    if not bill.get("contractorId"):
+        raise ElbaError(f"в счёте {bill.get('number') or bill_id} нет контрагента — повтор невозможен")
     if items is not None and bill.get("withNDS") and any(it.get("nds_rate") is None for it in items):
         # для позиций без nds_rate подставляем единую ставку образца
         rates = {i.get("ndsRate") for i in src}
@@ -1211,9 +1257,9 @@ def elba_repeat_bill(
         rate = rates.pop()
         items = [{**it, "nds_rate": rate} if it.get("nds_rate") is None else it for it in items]
     if items is None:
-        # скидки и цены с НДС внутри elba_create_bill не передаёт — копия разошлась бы с образцом по сумме
-        if bill.get("withDiscount") or bill.get("sumsWithNds") or any(i.get("discount") for i in src):
-            raise ElbaError("в счёте скидка или цены с НДС внутри — передайте items явно")
+        # скидки elba_create_bill не передаёт — копия разошлась бы с образцом по сумме
+        if bill.get("withDiscount") or any(i.get("discount") for i in src):
+            raise ElbaError("в счёте скидка — передайте items явно")
         # неизвестное количество иначе молча станет 1; при НДС обязательна ставка
         need = ("productName", "quantity", "price") + (("ndsRate",) if bill.get("withNDS") else ())
         if any(i.get(k) is None for i in src for k in need):
@@ -1228,7 +1274,9 @@ def elba_repeat_bill(
     with _exclusive():
         return _create_bill(bill.get("contractorId"), items, bill_date, number, comment, bool(bill.get("withNDS")),
                             None, bill.get("bankAccountId"), bill.get("templateId"), placeholders, project,
-                            allow_duplicate, inherited_placeholders=bill.get("placeholderItems"))
+                            allow_duplicate, inherited_placeholders=bill.get("placeholderItems"),
+                            # null у образца — не false: решает Эльба, как в исходном счёте
+                            sums_with_nds=bill.get("sumsWithNds") if bill.get("withNDS") else None)
 
 
 def _fns(req: urllib.request.Request) -> dict:
@@ -1237,7 +1285,7 @@ def _fns(req: urllib.request.Request) -> dict:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         raise ElbaError(f"ФНС: HTTP {e.code}") from None
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         raise ElbaError(f"ФНС: {type(e).__name__} {e}") from None
 
 
@@ -1277,7 +1325,8 @@ def elba_invoice(client: str, work: str, amount: str) -> str:
 1. Найди клиента: elba_find_contractor по ИНН, иначе по названию; несколько совпадений — спроси, какой.
    Клиента нет — elba_lookup_inn по ИНН, покажи реквизиты и после подтверждения elba_create_contractor.
 2. Шаблон — elba_templates (там же теги шаблона и их default); неясно, какой подходит, — спроси.
-3. До создания покажи клиента, позиции, сумму, НДС, дату, шаблон и значения его тегов (если есть) и дождись подтверждения.
+3. До создания покажи клиента, позиции, сумму, НДС (ставка; в том числе или сверху цены), дату, шаблон и значения
+   его тегов (если есть) и дождись подтверждения.
 4. elba_create_bill с project (сайт или проект клиента) и всеми подтверждёнными тегами в placeholders — явно,
    не полагаясь на default; сверь номер, total и placeholders в ответе с подтверждённым.
 5. elba_document_link — ссылка для клиента.
@@ -1291,7 +1340,7 @@ def elba_close_work(bill: str, document: str = "акт") -> str:
     return f"""Закрой работы по счёту {bill} документом: {document}.
 
 1. Найди счёт: elba_report(number=...) по номеру (или elba_get_bill по id); нет в журнале — спроси id и добавь elba_track_bill.
-2. elba_get_bill: не оплачен — предупреди об этом.
+2. elba_get_bill: отменён (rejected) — остановись, документ не делай; не оплачен — предупреди об этом.
 3. До создания покажи клиента, позиции, сумму, основание (счёт № от), дату документа (по умолчанию сегодня),
    шаблон и значения его тегов (если есть, default — в elba_templates) и дождись подтверждения — всегда,
    даже если счёт оплачен.
@@ -1306,8 +1355,9 @@ def elba_remind_debtors(min_days: int = 7) -> str:
     return f"""Подготовь напоминания по неоплаченным счетам старше {min_days} дн.
 
 1. elba_payment_news — что оплачено с прошлой проверки; elba_unpaid — кто должен.
-2. Для каждого счёта с days ≥ {min_days}: контакт — elba_get_contractor; остаток — total − paid;
-   ссылка — link из elba_unpaid (нет — elba_document_link).
+2. Для каждого счёта с days ≥ {min_days}: контакт — elba_get_contractor; остаток — total − paid
+   (total или paid null — остаток не считай, сверь счёт в Эльбе); ссылка — link из elba_unpaid, если она не снята
+   (linkPublished false — спроси, вернуть ли её elba_link_publish); ссылки нет — elba_document_link.
 3. Вежливый черновик письма: номер и дата счёта, остаток, ссылка на оплату. Только черновики, не отправляй.
 4. Итог списком: клиент, счёт, остаток, дней, подготовлен ли черновик."""
 
@@ -1348,9 +1398,11 @@ def _cli(argv: list[str]) -> None:
         if not isinstance(args, dict):
             sys.exit("аргументы должны быть JSON-объектом {...}")
     try:
-        print(json.dumps(fn(**args), ensure_ascii=False, indent=2))
+        inspect.signature(fn).bind(**args)
     except TypeError as e:
         sys.exit(f"неверные аргументы для {name}: {e}")
+    try:
+        print(json.dumps(fn(**args), ensure_ascii=False, indent=2))
     except ElbaError as e:
         sys.exit(f"ошибка Эльбы: {e}")
 
