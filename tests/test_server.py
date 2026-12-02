@@ -34,12 +34,17 @@ class Fake:
     """API Эльбы в памяти: счета, документы, лента оплат."""
 
     def __init__(self):
-        self.bills, self.posts, self.news, self.contractors, self.n = {}, [], [], [], 0
+        self.bills, self.posts, self.news, self.contractors, self.templates, self.n = {}, [], [], [], {}, 0
 
     def __call__(self, method, path, body=None, query=None):
         p = re.sub(r"^/organizations/[^/]+", "", path)
         if method == "GET" and p == "/bank-accounts":
             return 200, {"bankAccounts": [{"id": "ACC", "closed": False}]}
+        if method == "GET" and p.startswith("/document-templates/"):
+            tid = p.split("/")[-1]
+            return 200, self.templates.get(
+                tid, {"id": tid, "name": tid, "documentType": "bill", "withFacture": True, "placeholders": []},
+            )
         if method == "POST" and p == "/contractors/search":
             flt = body["filter"]
             matched = [c for c in self.contractors
@@ -60,7 +65,7 @@ class Fake:
         if method == "POST" and p == "/bills":
             self.n += 1
             bid = f"B{self.n}"
-            self.bills[bid] = {
+            bill = {
                 "id": bid, "number": str(100 + self.n), "date": body["date"] + "T00:00:00",
                 "contractorId": body["contractorId"], "bankAccountId": body.get("bankAccountId"),
                 "withNDS": body["withNDS"], "status": "notPaid", "sumsWithNds": False, "withDiscount": False,
@@ -68,6 +73,12 @@ class Fake:
                 "warehouseItems": [{**r, "sum": r["price"] * r["quantity"], "ndsRate": r.get("ndsRate", "withoutNds")}
                                    for r in body["warehouseItems"]],
             }
+            if body.get("placeholderItems"):
+                bill["placeholderItems"] = [
+                    {"name": x["name"], "formatName": x["name"], "value": x["value"]}
+                    for x in body["placeholderItems"]
+                ]
+            self.bills[bid] = bill
             return 201, {"id": bid}
         if method == "GET" and p.startswith("/bills/"):
             return 200, json.loads(json.dumps(self.bills[p.split("/")[-1]]))
@@ -101,7 +112,9 @@ class Fake:
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("ELBA_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("ELBA_API_KEY", "test")
+    monkeypatch.delenv("ELBA_PLACEHOLDERS", raising=False)
     s = load()
+    s.HERE = tmp_path
     s._org = lambda: "ORG"
     f = Fake()
     s._request = f
@@ -1106,3 +1119,130 @@ def test_script_and_pyproject_metadata_in_sync():
     script = tomllib.loads(script_toml)
     assert script["requires-python"] == pyproject["requires-python"]
     assert script["dependencies"] == pyproject["dependencies"]
+
+
+def test_bill_placeholders_defaults_override_and_errors(env, monkeypatch):
+    s, f, _ = env
+    tag = "Срок действия счета в днях"
+    f.templates["T_DAYS"] = {
+        "id": "T_DAYS", "name": "Оферта", "documentType": "bill", "withFacture": True,
+        "placeholders": [{"name": tag}],
+    }
+    # без значения тега — ошибка, счёт не создаётся
+    with pytest.raises(s.ElbaError, match="не заполнены теги"):
+        s.elba_create_bill("C1", ITEM, template_id="T_DAYS")
+    # лишний тег, которого нет в шаблоне — ошибка
+    with pytest.raises(s.ElbaError, match="нет в шаблоне"):
+        s.elba_create_bill("C1", ITEM, template_id="T_DAYS", placeholders={tag: 30, "Чужой": "1"})
+    # тег для шаблона без тегов — ошибка
+    with pytest.raises(s.ElbaError, match="нет в шаблоне"):
+        s.elba_create_bill("C1", ITEM, template_id="T_EMPTY", placeholders={tag: 30})
+    # placeholders без template_id — ошибка
+    with pytest.raises(s.ElbaError, match="template_id"):
+        s.elba_create_bill("C1", ITEM, placeholders={tag: 30})
+    # пустое / невалидное значение тега — ошибка
+    for bad in ("", "   ", None, True, float("nan")):
+        with pytest.raises(s.ElbaError, match="значение"):
+            s.elba_create_bill("C1", ITEM, template_id="T_DAYS", placeholders={tag: bad})
+    assert f.bills == {}
+
+    # дефолт из ELBA_PLACEHOLDERS (плюс лишний дефолт для другого шаблона не мешает)
+    monkeypatch.setenv("ELBA_PLACEHOLDERS", json.dumps({tag: 30, "Другой тег": "x"}, ensure_ascii=False))
+    r1 = s.elba_create_bill("C1", ITEM, template_id="T_DAYS")
+    assert r1["placeholderItems"] == [{"name": tag, "formatName": tag, "value": "30"}]
+    assert r1["placeholders"] == {tag: "30"}
+    assert s.elba_get_bill(r1["id"])["placeholders"] == {tag: "30"}
+
+    # шаблон без тегов и счёт без шаблона с заданным ELBA_PLACEHOLDERS создаются спокойно
+    s.elba_create_bill("C2", ITEM, template_id="T_EMPTY")
+    s.elba_create_bill("C3", ITEM)
+
+    # явное переопределение на время акции (числом)
+    r_promo = s.elba_create_bill("C4", ITEM, template_id="T_DAYS", placeholders={tag: 7})
+    assert r_promo["placeholders"] == {tag: "7"}
+
+    # битый ELBA_PLACEHOLDERS — понятная ошибка
+    for bad_env in ("{not json", '["list"]', '{"": "1"}', json.dumps({tag: ""})):
+        monkeypatch.setenv("ELBA_PLACEHOLDERS", bad_env)
+        with pytest.raises(s.ElbaError):
+            s.elba_create_bill("C5", ITEM, template_id="T_DAYS")
+
+
+def test_act_placeholders(env, monkeypatch):
+    s, f, _ = env
+    tag = "Договор №"
+    f.templates["T_ACT"] = {
+        "id": "T_ACT", "name": "Акт", "documentType": "act", "withFacture": True,
+        "placeholders": [{"name": tag}],
+    }
+    s.elba_create_bill("C1", ITEM)
+
+    with pytest.raises(s.ElbaError, match="не заполнены теги"):
+        s.elba_create_act("C1", ITEM, template_id="T_ACT")
+    with pytest.raises(s.ElbaError, match="не заполнены теги"):
+        s.elba_act_from_bill("B1", template_id="T_ACT")
+    with pytest.raises(s.ElbaError, match="нет в шаблоне"):
+        s.elba_create_act("C1", ITEM, template_id="T_ACT", placeholders={"НетТакого": "1"})
+    assert f.posts == []
+
+    monkeypatch.setenv("ELBA_PLACEHOLDERS", json.dumps({tag: "12/2026"}, ensure_ascii=False))
+    s.elba_create_act("C1", ITEM, template_id="T_ACT")
+    assert f.posts[-1][1]["placeholderItems"] == [{"name": tag, "value": "12/2026"}]
+
+    s.elba_act_from_bill("B1", template_id="T_ACT", placeholders={tag: "99/2026"})
+    assert f.posts[-1][1]["placeholderItems"] == [{"name": tag, "value": "99/2026"}]
+
+
+def test_repeat_bill_copies_and_overrides_placeholders(env, monkeypatch):
+    s, f, _ = env
+    tag = "Срок действия счета в днях"
+    f.templates["T_DAYS"] = {
+        "id": "T_DAYS", "name": "Оферта", "documentType": "bill", "withFacture": True,
+        "placeholders": [{"name": tag}],
+    }
+    monkeypatch.setenv("ELBA_PLACEHOLDERS", json.dumps({tag: "30"}, ensure_ascii=False))
+    src = s.elba_create_bill("C1", ITEM, template_id="T_DAYS", placeholders={tag: "14"}, bill_date="2026-10-01")
+
+    # повтор копирует "14" из исходного счёта, а не сбрасывает на дефолт "30"
+    rep1 = s.elba_repeat_bill(src["id"], bill_date="2026-11-01")
+    assert rep1["placeholders"] == {tag: "14"}
+
+    # как в Swagger PlaceholderItemToRead: name без пробелов, formatName — имя тега из шаблона
+    f.bills[src["id"]]["placeholderItems"] = [
+        {"name": "СрокДействияСчетаВДнях", "formatName": tag, "value": "14"},
+    ]
+    assert s.elba_get_bill(src["id"])["placeholders"] == {tag: "14"}
+    rep2 = s.elba_repeat_bill(src["id"], bill_date="2026-12-01")
+    assert rep2["placeholders"] == {tag: "14"}
+
+    # явное переопределение тега в elba_repeat_bill
+    rep3 = s.elba_repeat_bill(src["id"], bill_date="2027-01-01", placeholders={tag: 5})
+    assert rep3["placeholders"] == {tag: "5"}
+    # лишний тег и пустое переопределение отклоняются даже при валидном унаследованном теге
+    with pytest.raises(s.ElbaError, match="нет в шаблоне"):
+        s.elba_repeat_bill(src["id"], bill_date="2027-01-15", placeholders={"НетТакого": "1"})
+    with pytest.raises(s.ElbaError, match="значение"):
+        s.elba_repeat_bill(src["id"], bill_date="2027-01-15", placeholders={tag: ""})
+
+    # если в исходном счёте тег пустой — подставляется дефолт из ELBA_PLACEHOLDERS, без дефолта — ошибка
+    f.bills[src["id"]]["placeholderItems"] = [{"name": tag, "formatName": tag, "value": ""}]
+    rep4 = s.elba_repeat_bill(src["id"], bill_date="2027-02-01")
+    assert rep4["placeholders"] == {tag: "30"}
+    monkeypatch.delenv("ELBA_PLACEHOLDERS", raising=False)
+    with pytest.raises(s.ElbaError, match="не заполнены теги"):
+        s.elba_repeat_bill(src["id"], bill_date="2027-03-01")
+
+
+def test_env_parses_json_placeholders_from_dotenv(env):
+    s, _, tmp = env
+    (tmp / ".env").write_text(
+        '# комментарий\nELBA_PLACEHOLDERS={"Срок действия счета в днях": "30"}\n',
+        encoding="utf-8",
+    )
+    assert s._default_placeholders() == {"Срок действия счета в днях": "30"}
+
+    (tmp / ".env").write_text(
+        "ELBA_PLACEHOLDERS='{\"Срок действия счета в днях\": 30}'\n",
+        encoding="utf-8",
+    )
+    assert s._default_placeholders() == {"Срок действия счета в днях": "30"}
