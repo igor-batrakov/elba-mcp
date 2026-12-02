@@ -600,10 +600,14 @@ _UPDATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempote
 _CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)
 
 
-def _tool(annotations: ToolAnnotations):
+def _tool(annotations: ToolAnnotations, hint: str | None = None):
     """@mcp.tool, но непредвиденное исключение (KeyError на неожиданном ответе Эльбы и т. п.) доходит
     до клиента текстом: SDK показывает текст только у ToolError (ElbaError), прочие — «Error executing tool».
-    Возвращает исходную функцию: прямые вызовы (CLI, тесты) видят исключения как есть."""
+    Возвращает исходную функцию: прямые вызовы (CLI, тесты) видят исключения как есть.
+    hint — что проверить после сбоя; у создающих по умолчанию — не создался ли документ."""
+    if hint is None and not annotations.read_only_hint:
+        hint = "документ мог создаться, проверьте в Эльбе перед повтором"
+    suffix = f" — {hint}" if hint else ""
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -612,13 +616,7 @@ def _tool(annotations: ToolAnnotations):
             except ElbaError:
                 raise
             except Exception as e:
-                if annotations.read_only_hint:
-                    hint = ""
-                elif annotations.idempotent_hint:  # _UPDATE: журнал, публикация ссылки
-                    hint = " — изменение могло частично примениться, проверьте результат в Эльбе"
-                else:
-                    hint = " — документ мог создаться, проверьте в Эльбе перед повтором"
-                raise ElbaError(f"неожиданный ответ или сбой: {type(e).__name__}: {e}{hint}") from e
+                raise ElbaError(f"неожиданный ответ или сбой: {type(e).__name__}: {e}{suffix}") from e
         mcp.tool(annotations=annotations)(wrapper)
         return fn
     return deco
@@ -803,7 +801,7 @@ def elba_get_bill(bill_id: str) -> dict:
     return bill
 
 
-@_tool(_UPDATE)
+@_tool(_UPDATE, hint="счёт мог не записаться в журнал, проверьте elba_report(number=...)")
 def elba_track_bill(bill_id: str, project: str | None = None) -> dict:
     """Добавить в журнал счёт, выставленный не через этот сервер (в Эльбе вручную или до появления журнала).
     Этим же инструментом можно обновить project у уже отслеживаемого счёта."""
@@ -1151,7 +1149,7 @@ def _link_id(url: str | None) -> str | None:
     return f"{tail[:8]}-{tail[8:12]}-{tail[12:16]}-{tail[16:20]}-{tail[20:]}"
 
 
-@_tool(_UPDATE)
+@_tool(_UPDATE, hint="публикация ссылки могла измениться, откройте ссылку и проверьте")
 def elba_link_publish(
     document_id: str | None = None,
     link_id: str | None = None,
