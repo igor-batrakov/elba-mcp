@@ -524,17 +524,28 @@ def _apply_bill_entry(j: dict, bill: dict, cname: str | None = None,
     return {"id": bill["id"], **entry}
 
 
-def _track(bill: dict, project: str | None = None, **extra) -> dict:
+def _track(bill: dict, project: str | None = None, only_existing: bool = False, **extra) -> dict | None:
     """Записать или обновить счёт в журнале. Пустые поля не затирают известное — кроме сумм:
-    у перечитанного счёта (с позициями) они всегда свежие, даже неизвестные."""
+    у перечитанного счёта (с позициями) они всегда свежие, даже неизвестные.
+    only_existing — только обновить: наличие проверяется под той же блокировкой, что и запись, иначе
+    параллельный elba_untrack_bill вернулся бы из старого ответа. Убранный elba_untrack_bill счёт
+    возвращается с прежней записью: без неё пропали бы акт и УПД и защита от второго."""
     cid = bill.get("contractorId")
     cname = None
+    with _journal(write=False) as j:
+        cur = j["bills"].get(bill["id"])
+    if cur is None and only_existing:
+        return None  # без лишнего запроса имени клиента; под блокировкой записи проверяется ещё раз
     if cid:
-        with _journal(write=False) as j:
-            cur = j["bills"].get(bill["id"])
         if cur is None or cid != cur.get("contractorId") or "contractor" not in cur:
             cname = _contractor_name(cid)  # сетевой запрос — строго вне journal.lock
     with _journal() as j:
+        if bill["id"] not in j["bills"]:
+            if only_existing:
+                return None
+            old = (j.get("untracked") or {}).pop(bill["id"], None)
+            if isinstance(old, dict):
+                j["bills"][bill["id"]] = old
         return _apply_bill_entry(j, bill, cname=cname, project=project, extra=extra)
 
 
@@ -614,7 +625,8 @@ def _news(org: str, offset: int) -> list[dict]:
         batch = res["news"]
         news += batch
         if len(batch) < 1000:
-            return news
+            # по возрастанию id: последняя новость о счёте — его текущая сумма, порядок ответа не гарантирован
+            return sorted(news, key=lambda n: n["id"])
         offset = max(n["id"] for n in batch) + 1  # offset — id новости, с которой читать
 
 
@@ -919,7 +931,7 @@ def elba_get_bill(bill_id: str) -> dict:
     или id либо адрес публичной ссылки на счёт из журнала.
     webEditUrl — редактор счёта в Эльбе для владельца, НЕ для клиента: API не умеет менять счёт, правка — там;
     после правки вызовите elba_get_bill снова, чтобы обновить журнал."""
-    value = bill_id.strip()
+    value, by_number = bill_id.strip(), None
     try:
         found = _bill_by_link(value)
     except Exception:
@@ -941,7 +953,7 @@ def elba_get_bill(bill_id: str) -> dict:
             raise ElbaError(f"счетов с номером {value} в журнале {len(hits)}: {hits} — "
                             "уточните у пользователя, какой, и передайте его id")
         if hits:
-            value = hits[0]["id"]
+            value, by_number = hits[0]["id"], value
     try:
         bill = _fetch_bill(value)
     except ElbaError as e:
@@ -953,10 +965,13 @@ def elba_get_bill(bill_id: str) -> dict:
     bill["webEditUrl"] = ("https://elba.kontur.ru/Business/Documents/DocumentEditing/EditDocument"
                           f"?id={urllib.parse.quote(bill_id)}&type=Bill")
     try:
-        if _tracked(bill_id) is not None:
-            _track(bill)
+        _track(bill, only_existing=True)
     except Exception:
         pass  # журнал — вспомогательный: его сбой не должен скрыть счёт, в том числе только что созданный
+    if by_number and str(bill.get("number") or "").strip() != by_number:
+        # номер в журнале устарел (счёт перенумеровали в Эльбе) — не выдавать другой счёт за запрошенный
+        raise ElbaError(f"в журнале счёт {bill_id} записан под №{by_number}, а в Эльбе у него №{bill.get('number')} — "
+                        "журнал обновлён; уточните у пользователя, какой счёт нужен")
     return bill
 
 
@@ -972,7 +987,8 @@ def elba_track_bill(bill_id: str, project: str | None = None) -> dict:
 def elba_untrack_bill(bill_id: str, force: bool = False) -> dict:
     """Убрать счёт из журнала. Нужно, когда счёт удалён в Эльбе вручную: иначе он ломает долг в elba_unpaid
     (debt null) и завышает elba_report. Счёт, который в Эльбе есть, убирается только с force=true —
-    отменённый (rejected) убирать не нужно, отчёты его не считают. Вернуть в журнал — elba_track_bill."""
+    отменённый (rejected) убирать не нужно, отчёты его не считают. Вернуть в журнал — elba_track_bill
+    (запись вернётся с прежними актом, УПД и ссылками)."""
     entry = _tracked(bill_id)
     if entry is None:
         raise ElbaError(f"счёта {bill_id} нет в журнале")
@@ -982,6 +998,8 @@ def elba_untrack_bill(bill_id: str, force: bool = False) -> dict:
                         "из журнала убирается только удалённый; убрать всё равно — force=true")
     with _journal() as j:
         removed = j["bills"].pop(bill_id, None)
+        if removed is not None:  # акт, УПД и ссылки вернутся при elba_track_bill
+            j.setdefault("untracked", {})[bill_id] = removed
     return {"id": bill_id, "removed": removed is not None, "deletedInElba": code == 404,
             "entry": removed or entry}
 
@@ -1099,11 +1117,12 @@ def elba_payment_news() -> dict:
     with _exclusive():
         with _journal(write=False) as j:
             start = j.get("news_offset")
+            subscribed = j.get("newsSubscribed")
             known = {bid: dict(e) for bid, e in j["bills"].items()}
-        if start is None:
+        if not subscribed:
             # включатель накопления ленты (не вебхук); повторный вызов отвечает 204 и ленту не трогает
-            # (проверено на живом API 04.12.2026) — вызывается при первой отметке; сбой — ошибка без отметки,
-            # чтобы следующий вызов включил ленту снова, а не ждал оплат из выключенной
+            # (проверено на живом API 04.12.2026). Отметка — отдельно от курсора: журнал прошлой версии
+            # с курсором тоже включит ленту. Сбой — ошибка до сдвига курсора, следующий вызов повторит
             _request("POST", f"/organizations/{org}/document-news/subscription")
         news = _news(org, start or 0)
         payments = [n["newsContent"] for n in news if n.get("newsType") == "billPaymentNews"]
@@ -1131,6 +1150,7 @@ def elba_payment_news() -> dict:
                 if entry is not None:
                     entry.update(status=p["billStatus"], total=p["billSum"], paid=p["relatedPaymentsSum"])
             j["news_offset"] = max(n["id"] for n in news) + 1 if news else (start or 0)
+            j["newsSubscribed"] = True
     if start is None:
         return {"initialized": True, "skipped": len(news),
                 "message": "отметка поставлена в конец ленты; следующий вызов покажет новые оплаты"}
@@ -1412,15 +1432,17 @@ def elba_document_link(document_id: str, with_signatures: bool = True, qr_paymen
                "warning": "ссылка создана раньше и сохранила прежние настройки (печать, QR, публикация); "
                           "если её снимали с публикации — верните elba_link_publish(published=true)"}
     try:
-        if res.get("url") and slot is not None:
-            bid, prefix = slot
-            k_url, k_id, k_pub = _link_keys(prefix)
+        with _journal(write=False) as j:
+            known = _find_link_slot(j["bills"], document_id) is not None
+        if res.get("url") and known:  # документ не из журнала — журнал не перезаписывается
             with _journal() as j:
-                if bid in j["bills"]:
-                    upd = {k_url: res["url"], k_id: res.get("id")}
-                    if code != 409:  # у прежней ссылки публикация неизвестна
-                        upd[k_pub] = True
-                    j["bills"][bid].update(upd)
+                # место — заново, под блокировкой записи: пока шёл запрос, по счёту мог появиться новый акт,
+                # и ссылка старого не должна попасть в его поля
+                now = _find_link_slot(j["bills"], document_id)
+                if now is not None:
+                    k_url, k_id, k_pub = _link_keys(now[1])
+                    # у прежней ссылки (409) публикация неизвестна — null, а не «опубликована»
+                    j["bills"][now[0]].update({k_url: res["url"], k_id: res.get("id"), k_pub: None if code == 409 else True})
     except Exception:
         pass  # ссылка важнее журнала
     return res
@@ -1453,8 +1475,11 @@ def elba_link_publish(
             slot = _find_link_slot(j["bills"], document_id)
             if slot:
                 entry = dict(j["bills"][slot[0]])
-    elif link_id:
-        slot = _bill_by_link(link_id)  # ссылка из журнала: известно, на какой документ
+    elif link_id and qr_payment is None:
+        try:
+            slot = _bill_by_link(link_id)  # ссылка из журнала: известно, на какой документ
+        except Exception:
+            slot = None  # журнал не нужен, чтобы снять ссылку по известному id
     if not link_id and slot and entry:
         k_url, k_id, _ = _link_keys(slot[1])
         link_id = entry.get(k_id) or _link_id(entry.get(k_url))
@@ -1462,8 +1487,11 @@ def elba_link_publish(
         raise ElbaError("не знаю id ссылки: укажите link_id (его вернул elba_document_link)")
     if qr_payment is None:
         if slot is None and not document_id:
-            raise ElbaError("ссылки нет в журнале — укажите document_id или qr_payment (true только для счёта)")
-        qr_payment = _is_bill(_org(), document_id, slot)
+            if published:
+                raise ElbaError("ссылки нет в журнале — укажите document_id или qr_payment (true только для счёта)")
+            qr_payment = False  # снятая ссылка не открывается, QR не важен — снятие не ждёт типа документа
+        else:
+            qr_payment = _is_bill(_org(), document_id, slot)
     body = {"isPublished": published, "withSignatures": with_signatures, "isQrCodeEnabled": qr_payment}
     _request("PUT", f"/organizations/{_org()}/document-links/{link_id}", body)
     out = {"linkId": link_id, "published": published}
@@ -1610,7 +1638,7 @@ def elba_remind_debtors(min_days: int = 7) -> str:
 1. elba_payment_news — что оплачено с прошлой проверки; elba_unpaid — кто должен.
 2. Для каждого счёта с days ≥ {min_days}: контакт — elba_get_contractor; остаток — total − paid
    (total или paid null — остаток не считай, сверь счёт в Эльбе); ссылка — link из elba_unpaid, если она не снята
-   (linkPublished false — спроси, вернуть ли её elba_link_publish); ссылки нет — спроси, создать ли её
+   (linkPublished не true — false или null, неизвестно, — спроси, вернуть ли её elba_link_publish); ссылки нет — спроси, создать ли её
    elba_document_link, иначе в письме без ссылки.
 3. Вежливый черновик письма: номер и дата счёта, остаток, ссылка на оплату. Только черновики, не отправляй.
 4. Итог списком: клиент, счёт, остаток, дней, подготовлен ли черновик."""

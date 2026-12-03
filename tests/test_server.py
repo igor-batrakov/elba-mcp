@@ -1206,7 +1206,9 @@ def test_link_qr_only_for_bills_and_existing_link(env):
     s.elba_link_publish(link_id=journal(tmp)["bills"]["B1"]["linkId"], published=True)
     assert sent[-1][1]["isQrCodeEnabled"] is True
     with pytest.raises(s.ElbaError, match="qr_payment"):
-        s.elba_link_publish(link_id="L-unknown")
+        s.elba_link_publish(link_id="L-unknown", published=True)
+    s.elba_link_publish(link_id="L-unknown")  # снять можно и без журнала: QR выключен
+    assert sent[-1] == ("PUT", {"isPublished": False, "withSignatures": True, "isQrCodeEnabled": False})
 
     # ссылка уже есть: 409 с id — дочитываем адрес, а не падаем
     def conflict(method, path, body=None, query=None, accept=()):
@@ -1221,7 +1223,7 @@ def test_link_qr_only_for_bills_and_existing_link(env):
     r = s.elba_document_link("B1")
     assert r["existing"] and r["id"] == "L-OLD" and r["url"].endswith("/old") and "elba_link_publish" in r["warning"]
     e = journal(tmp)["bills"]["B1"]
-    assert e["linkId"] == "L-OLD" and e["link"].endswith("/old") and e["linkPublished"] is True  # прежнее значение
+    assert e["linkId"] == "L-OLD" and e["link"].endswith("/old") and e["linkPublished"] is None  # неизвестно
 
 
 def test_get_bill_by_number(env, monkeypatch):
@@ -1246,6 +1248,79 @@ def test_get_bill_by_number(env, monkeypatch):
     with pytest.raises(s.ElbaError) as e:
         s.elba_get_bill(uid)
     assert "elba_track_bill" not in str(e.value)
+
+
+def test_link_written_to_slot_found_after_post(env):
+    s, f, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    first = s.elba_act_from_bill("B1")
+    real = f.__call__
+
+    def racing(method, path, body=None, query=None, accept=()):
+        res = real(method, path, body, query, accept)
+        if method == "POST" and path.endswith("/document-links"):
+            with s._journal() as j:  # другая сессия успела создать второй акт
+                j["bills"]["B1"]["act"] = "D-NEW"
+        return res
+
+    s._request = racing
+    s.elba_document_link(first["id"])
+    e = journal(tmp)["bills"]["B1"]
+    assert e["act"] == "D-NEW" and not any(k.startswith("actLink") for k in e)
+
+
+def test_get_bill_by_stale_number(env):
+    s, f, tmp = env
+    s.elba_create_bill("C1", ITEM)  # №101
+    f.bills["B1"]["number"] = "201"  # перенумеровали в Эльбе
+    with pytest.raises(s.ElbaError, match="№201"):
+        s.elba_get_bill("101")
+    assert journal(tmp)["bills"]["B1"]["number"] == "201"
+    assert s.elba_get_bill("201")["id"] == "B1"
+
+
+def test_news_sorted_by_id(env):
+    s, f, _ = env
+    s.elba_create_bill("C1", ITEM)
+    f.news = [
+        {"id": 1, "newsType": "billPaymentNews", "newsContent": {"billId": "B1", "billStatus": "partiallyPaid",
+                                                                   "billSum": 40000, "relatedPaymentsSum": 700}},
+        {"id": 0, "newsType": "billPaymentNews", "newsContent": {"billId": "B1", "billStatus": "partiallyPaid",
+                                                                   "billSum": 40000, "relatedPaymentsSum": 300}},
+    ]
+    assert [n["id"] for n in s._news("ORG", 0)] == [0, 1]
+    assert s._latest_payments("ORG")["B1"]["relatedPaymentsSum"] == 700
+
+
+def test_untrack_force_then_track_restores_act(env):
+    s, _, tmp = env
+    s.elba_create_bill("C1", ITEM, project="site.ru")
+    act = s.elba_act_from_bill("B1")
+    s.elba_untrack_bill("B1", force=True)
+    assert "B1" not in journal(tmp)["bills"]
+    s.elba_track_bill("B1")
+    e = journal(tmp)["bills"]["B1"]
+    assert e["act"] == act["id"] and e["project"] == "site.ru" and "B1" not in journal(tmp).get("untracked", {})
+    with pytest.raises(s.ElbaError, match="уже создан"):
+        s.elba_act_from_bill("B1")
+
+
+def test_get_bill_does_not_resurrect_untracked(env):
+    s, _, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    bill = s._fetch_bill("B1")
+    s.elba_untrack_bill("B1", force=True)  # между чтением и записью
+    assert s._track(bill, only_existing=True) is None
+    assert "B1" not in journal(tmp)["bills"]
+
+
+def test_old_journal_with_cursor_subscribes(env):
+    s, f, tmp = env
+    (tmp / "journal-ORG.json").write_text(json.dumps({"bills": {}, "news_offset": 0}), encoding="utf-8")
+    assert s.elba_payment_news() == {"payments": []} and f.subscriptions == 1
+    assert journal(tmp)["newsSubscribed"] is True
+    s.elba_payment_news()
+    assert f.subscriptions == 1
 
 
 def test_get_bill_by_link_id(env, monkeypatch):
