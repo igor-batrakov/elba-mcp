@@ -1207,11 +1207,13 @@ def _bill_by_link(value: str) -> tuple[str, str] | None:
         bills = j["bills"]
     if not value or value in bills:
         return None
+    bare = value.lower().replace("-", "")
     for bid, e in bills.items():
         for prefix in ("", "act", "upd"):
             k_url, k_id, _ = _link_keys(prefix)
-            lid = e.get(k_id)
-            if value == e.get(k_url) or (lid and (value == lid or value.rstrip("/").endswith("/" + lid))):
+            lid = e.get(k_id) or _link_id(e.get(k_url))  # в старых записях журнала только адрес
+            # адрес — только целиком: чужой адрес с тем же хвостом не должен дать счёт
+            if value == e.get(k_url) or (lid and bare == lid.lower().replace("-", "")):
                 return bid, prefix
     return None
 

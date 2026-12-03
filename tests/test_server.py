@@ -1035,6 +1035,19 @@ def test_get_bill_by_link_id(env, monkeypatch):
     # ссылка на УПД — ошибка с id счёта, а не 404
     with pytest.raises(s.ElbaError, match="УПД по счёту B1"):
         s.elba_get_bill(upd_link["id"])
+    # чужой адрес с тем же хвостом — не ссылка из журнала: ищется как id счёта
+    s._request = lambda *a, **k: (_ for _ in ()).throw(s.ElbaError("404"))
+    with pytest.raises(s.ElbaError, match="404"):
+        s.elba_get_bill("https://evil.example/x/" + link["id"])
+    s._request = env[1]
+    # старая запись журнала: только адрес, id ссылки — из адреса, в любом написании
+    j = journal(env[2])
+    hexid = "a1b2c3d4" + "0" * 24
+    j["bills"]["B1"].pop("linkId")
+    j["bills"]["B1"]["link"] = "https://elba.example/Documents/" + hexid
+    (env[2] / "journal-ORG.json").write_text(json.dumps(j), encoding="utf-8")
+    assert s.elba_get_bill(hexid)["id"] == "B1"
+    assert s.elba_get_bill("a1b2c3d4-0000-0000-0000-000000000000".upper())["id"] == "B1"
     # сбой журнала не мешает искать по id как есть
     monkeypatch.setattr(s, "_journal", lambda **k: (_ for _ in ()).throw(OSError("disk")))
     assert s.elba_get_bill("B1")["id"] == "B1"
