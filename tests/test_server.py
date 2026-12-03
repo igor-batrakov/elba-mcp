@@ -1023,6 +1023,23 @@ def test_act_and_upd_links_in_journal(env, monkeypatch):
     assert writes == 0
 
 
+def test_get_bill_by_link_id(env, monkeypatch):
+    s, _, _ = env
+    s.elba_create_bill("C1", ITEM)
+    link = s.elba_document_link("B1")
+    s.elba_act_from_bill("B1")
+    upd_link = s.elba_document_link(s.elba_upd_from_bill("B1")["id"])  # D2: у фейка id ссылки — по последней цифре
+    # id и адрес ссылки на счёт ведут к самому счёту
+    assert s.elba_get_bill(link["id"])["id"] == "B1"
+    assert s.elba_get_bill(link["url"])["id"] == "B1"
+    # ссылка на УПД — ошибка с id счёта, а не 404
+    with pytest.raises(s.ElbaError, match="УПД по счёту B1"):
+        s.elba_get_bill(upd_link["id"])
+    # сбой журнала не мешает искать по id как есть
+    monkeypatch.setattr(s, "_journal", lambda **k: (_ for _ in ()).throw(OSError("disk")))
+    assert s.elba_get_bill("B1")["id"] == "B1"
+
+
 def test_find_contractor_and_async_task(env, monkeypatch):
     s, f, _ = env
     with pytest.raises(s.ElbaError, match="inn или name"):

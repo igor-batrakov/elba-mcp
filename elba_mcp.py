@@ -43,7 +43,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import StrictFloat, StrictInt  # pydantic — основа mcp SDK, отдельной зависимостью не объявлен
 
-__version__ = "0.1.3"  # единственное место версии: pyproject.toml читает её отсюда
+__version__ = "0.1.4"  # единственное место версии: pyproject.toml читает её отсюда
 
 BASE = "https://elba-api.kontur.ru/v1"
 HERE = Path(__file__).resolve().parent
@@ -841,7 +841,19 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
 def elba_get_bill(bill_id: str) -> dict:
     """Счёт по id: номер, позиции, сумма, заполненные теги шаблона (placeholderItems и словарь placeholders)
     и статус оплаты (notPaid, paid, partiallyPaid, rejected, overdue).
-    total — null, если Эльба не вернула сумму хотя бы одной позиции. Счёт из журнала обновляется в журнале."""
+    total — null, если Эльба не вернула сумму хотя бы одной позиции. Счёт из журнала обновляется в журнале.
+    Вместо id счёта можно передать id или адрес его публичной ссылки из журнала."""
+    try:
+        found = _bill_by_link(bill_id.strip())
+    except Exception:
+        found = None  # журнал — вспомогательный: без него счёт ищется по id как есть
+    if found:
+        bid, kind = found
+        if kind:
+            name = {"act": "акта", "upd": "УПД"}[kind]
+            raise ElbaError(f"{bill_id} — ссылка на документ {name} по счёту {bid}, а не id счёта; "
+                            f"счёт — elba_get_bill(\"{bid}\")")
+        bill_id = bid
     bill = _fetch_bill(bill_id)
     try:
         if _tracked(bill_id) is not None:
@@ -1186,6 +1198,21 @@ def _find_link_slot(bills: dict, document_id: str) -> tuple[str, str] | None:
             return bid, "act"
         if e.get("upd") == document_id:
             return bid, "upd"
+    return None
+
+
+def _bill_by_link(value: str) -> tuple[str, str] | None:
+    """Счёт из журнала, если value — не id счёта, а id или адрес ссылки на счёт (''), акт ('act') или УПД ('upd')."""
+    with _journal(write=False) as j:
+        bills = j["bills"]
+    if not value or value in bills:
+        return None
+    for bid, e in bills.items():
+        for prefix in ("", "act", "upd"):
+            k_url, k_id, _ = _link_keys(prefix)
+            lid = e.get(k_id)
+            if value == e.get(k_url) or (lid and (value == lid or value.rstrip("/").endswith("/" + lid))):
+                return bid, prefix
     return None
 
 
