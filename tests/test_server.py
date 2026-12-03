@@ -444,6 +444,80 @@ def test_payment_news_subscription_failure_keeps_cursor_unset(env, monkeypatch):
     assert s.elba_payment_news()["initialized"] and f.subscriptions == 1
 
 
+def test_bad_dates_rejected_before_post(env):
+    import anyio
+    s, f, _ = env
+
+    async def call(name, args):
+        try:
+            await s.mcp.call_tool(name, args)
+        except Exception as e:
+            return str(e)
+
+    for name, args in (
+        ("elba_create_bill", {"contractor_id": "C1", "items": ITEM, "bill_date": "04.12.2026"}),
+        ("elba_create_act", {"contractor_id": "C1", "items": ITEM, "act_date": "2026-13-01"}),
+        ("elba_create_upd", {"contractor_id": "C1", "items": ITEM, "reason_name": "Счёт", "reason_date": "вчера"}),
+        ("elba_report", {"date_from": "2026-1-1"}),
+    ):
+        msg = anyio.run(call, name, args)
+        assert "ГГГГ-ММ-ДД" in msg and "документ мог создаться" not in msg, (name, msg)
+    s.elba_create_bill("C1", ITEM)
+    with pytest.raises(s.ElbaError, match="act_date"):
+        s.elba_act_from_bill("B1", act_date="1.12.2026")
+    with pytest.raises(s.ElbaError, match="bill_date"):
+        s.elba_repeat_bill("B1", bill_date="2026/12/04")
+    assert f.posts == [] and len(f.bills) == 1
+    # пробелы вокруг даты не мешают
+    assert s.elba_report(date_from=" " + TODAY + " ")["total"]["bills"] == 1
+
+
+def test_reason_requires_name(env):
+    s, f, _ = env
+    with pytest.raises(s.ElbaError, match="reason_name"):
+        s.elba_create_act("C1", ITEM, reason_number="12", reason_date="2026-12-01")
+    with pytest.raises(s.ElbaError, match="reason_name"):
+        s.elba_create_upd("C1", ITEM, reason_date="2026-12-01")
+    assert f.posts == []
+    s.elba_create_act("C1", ITEM, reason_name=" Счёт ", reason_number="12", reason_date="2026-12-01")
+    body = f.posts[-1][1]
+    assert (body["reasonName"], body["reasonNumber"], body["reasonDate"]) == ("Счёт", "12", "2026-12-01")
+
+
+def test_contractor_fields_stripped(env):
+    s, _, _ = env
+    with pytest.raises(s.ElbaError, match="name"):
+        s.elba_create_contractor("   ")
+    c = s.elba_create_contractor(" ООО Альфа ", inn=" 7700000010 ", contact_name=" Иван ",
+                                 contact_email="   ", contact_phone=" ", address="  ")
+    assert c["name"] == "ООО Альфа" and c["inn"] == "7700000010" and "address" not in c
+    assert c["contacts"] == [{"name": "Иван", "phone": None, "emails": []}]
+    c = s.elba_create_contractor("ООО Бета", contact_email="   ")
+    assert "contacts" not in c
+
+
+def test_from_bill_sums_with_nds_only_with_nds(env):
+    s, f, _ = env
+    f.add_bill("B9", 1000)
+    f.bills["B9"].update(withNDS=False, sumsWithNds=True, bankAccountId="ACC")
+    f.bills["B9"]["warehouseItems"][0].update(productName="x", unitName="усл.")
+    s.elba_act_from_bill("B9")
+    assert "sumsWithNDS" not in f.posts[-1][1]
+
+
+def test_discount_bill_requested_not_recomputed(env):
+    s, f, tmp = env
+    f.add_bill("B9", 900)
+    f.bills["B9"]["withDiscount"] = True
+    f.bills["B9"]["warehouseItems"] = [{"price": 1000, "quantity": 1, "discount": 10, "sum": 900}]
+    s.elba_track_bill("B9")
+    e = journal(tmp)["bills"]["B9"]
+    assert e["total"] == 900 and "requested" not in e  # не 1000 без скидки
+    # дубль ловится по сумме со скидкой
+    with pytest.raises(s.ElbaError, match="похожий счёт"):
+        s.elba_create_bill("C9", [{"name": "x", "price": 900}], bill_date="2026-10-21")
+
+
 # --- акт и УПД ---
 
 def test_act_from_bill(env):

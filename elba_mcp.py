@@ -176,6 +176,32 @@ def _sums_with_nds(with_nds: bool, sums_with_nds: bool | None) -> bool | None:
     return sums_with_nds if with_nds else None
 
 
+def _iso_date(value: str | None, label: str) -> str | None:
+    """Дата ГГГГ-ММ-ДД или None. Проверяется до запроса: иначе Эльба ответит 400, а ValueError из проверки
+    дублей дошёл бы до клиента с ложным «документ мог создаться»."""
+    if value is None:
+        return None
+    v = value.strip() if isinstance(value, str) else value
+    try:
+        if not isinstance(v, str) or len(v) != 10:
+            raise ValueError
+        date.fromisoformat(v)
+    except ValueError:
+        raise ElbaError(f"{label}: дата должна быть в формате ГГГГ-ММ-ДД, например {date.today().isoformat()}, "
+                        f"а не {value!r}") from None
+    return v
+
+
+def _reason(name: str | None, number: str | None, when: str | None) -> tuple[str | None, str | None, str | None]:
+    """Основание документа: без названия Эльба требует reasonDate null (HTTP 400)."""
+    name = (name or "").strip() or None
+    number = (number or "").strip() or None
+    when = _iso_date(when, "reason_date")
+    if (number or when) and not name:
+        raise ElbaError("reason_number и reason_date задаются вместе с reason_name (например «Счёт»)")
+    return name, number, when
+
+
 def _open_accounts(org: str) -> list[dict]:
     """Открытые банковские счета организации, все страницы."""
     out, offset, limit = [], 0, 100
@@ -486,7 +512,9 @@ def _apply_bill_entry(j: dict, bill: dict, cname: str | None = None,
         entry["total"] = _total(bill)
         rows = bill["warehouseItems"] or []
         # requested — к оплате, как при создании: по нему ловятся дубли
-        if rows and all(r.get("price") is not None and r.get("quantity") is not None for r in rows):
+        discount = bill.get("withDiscount") or any(r.get("discount") for r in rows)
+        # со скидкой _payable дал бы сумму без неё — дубль сверяется с total из Эльбы
+        if rows and not discount and all(r.get("price") is not None and r.get("quantity") is not None for r in rows):
             entry["requested"] = _payable(rows, bill.get("withNDS"), bill.get("sumsWithNds"))
             entry["requestedPayable"] = True  # до 0.1.3 requested хранил сумму без НДС сверху
         elif not (extra and "requested" in extra):  # при создании сумма известна из запроса — оставить её
@@ -740,8 +768,14 @@ def elba_create_contractor(
 ) -> dict:
     """Создать контрагента. Если указан inn, проверяет дубль в Эльбе (по ИНН и КПП, если задан);
     allow_duplicate=true — создать всё равно."""
-    inn = (inn or "").strip() or None
-    kpp = (kpp or "").strip() or None
+    def clean(v: str | None) -> str | None:
+        return (v or "").strip() or None  # пробельное поле ушло бы в Эльбу (email «   » — HTTP 400)
+
+    name = clean(name)
+    if not name:
+        raise ElbaError("нужно непустое name — полное название клиента")
+    inn, kpp, short_name, address, ogrn = clean(inn), clean(kpp), clean(short_name), clean(address), clean(ogrn)
+    contact_name, contact_email, contact_phone = clean(contact_name), clean(contact_email), clean(contact_phone)
     body = {"name": name, "inn": inn, "kpp": kpp, "shortName": short_name, "address": address, "ogrn": ogrn}
     if contact_name or contact_email or contact_phone:
         body["contacts"] = [{
@@ -809,7 +843,7 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
                  bank_account_id, template_id, placeholders, project, allow_duplicate,
                  inherited_placeholders: list[dict] | None = None, sums_with_nds: bool | None = None) -> dict:
     org = _org()
-    bill_date = bill_date or date.today().isoformat()
+    bill_date = _iso_date(bill_date, "bill_date") or date.today().isoformat()
     template_id = (template_id or "").strip() or None
     sums = _sums_with_nds(with_nds, sums_with_nds)
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
@@ -966,6 +1000,8 @@ def elba_report(
     Статусы — из журнала; счета, у которых лента оплат с журналом расходится, перечитываются из Эльбы.
     Оплаченная часть — из ленты. Суммы null, если какую-то узнать не удалось; errors — счета, что не перечитались.
     byProject — список, project null — счета без проекта."""
+    date_from = _iso_date(date_from or None, "date_from")  # строки сравниваются: кривая дата молча дала бы не то
+    date_to = _iso_date(date_to or None, "date_to")
     latest = _latest_payments(_org())
     with _journal(write=False) as j:
         existing = {bid: dict(e) for bid, e in j["bills"].items()}
@@ -1076,12 +1112,15 @@ def elba_create_act(
     """Создать акт выполненных работ. items — как в elba_create_bill.
     При with_nds=true укажите общий nds_rate или "nds_rate" у каждой позиции — ставка сама не подставляется;
     sums_with_nds — как в elba_create_bill (по умолчанию НДС сверху цены).
-    Основание (например «Счёт», номер и дата счёта) — reason_name, reason_number, reason_date.
+    Основание (например «Счёт», номер и дата счёта) — reason_name, reason_number, reason_date (ГГГГ-ММ-ДД);
+    номер и дату основания без reason_name Эльба не принимает.
     bank_account_id — как в elba_create_bill. template_id — шаблон акта из elba_templates.
     placeholders — значения тегов шаблона (дефолты из ELBA_PLACEHOLDERS; незаполненный или лишний тег — ошибка).
     Акт по выставленному счёту проще сделать elba_act_from_bill."""
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
     sums = _sums_with_nds(with_nds, sums_with_nds)
+    act_date = _iso_date(act_date, "act_date")
+    reason_name, reason_number, reason_date = _reason(reason_name, reason_number, reason_date)
     org = _org()
     template_id = (template_id or "").strip() or None
     ph_items = _resolve_placeholders(org, template_id, placeholders, doc_type="act")
@@ -1132,7 +1171,7 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
     body = {
         "contractorId": bill.get("contractorId"),
         "bankAccountId": bill.get("bankAccountId") or _no_bank_in_bill(org, bill),
-        "sumsWithNDS": bill.get("sumsWithNds"),
+        "sumsWithNDS": bill.get("sumsWithNds") if bill.get("withNDS") else None,
         "withDiscount": bill.get("withDiscount"),
         "reasonName": "Счёт",
         "reasonNumber": bill.get("number"),
@@ -1173,6 +1212,7 @@ def elba_act_from_bill(
     """Акт по выставленному счёту: позиции, клиент и банковский счёт берутся из счёта, основание — «Счёт № от».
     act_date — ГГГГ-ММ-ДД, по умолчанию сегодня. placeholders — теги шаблона template_id (дефолты из ELBA_PLACEHOLDERS).
     Второй акт по тому же счёту — только с allow_duplicate=true."""
+    act_date = _iso_date(act_date, "act_date")
     with _exclusive():
         bill, body = _from_bill(bill_id, "act", allow_duplicate)
         template_id = (template_id or "").strip() or None
@@ -1200,9 +1240,12 @@ def elba_create_upd(
     with_nds — УПД со счётом-фактурой (статус 1), без — только передаточный документ (статус 2).
     nds_rate — ставка при with_nds (общая или у каждой позиции): withoutNds, nds0, nds5, nds10, nds20, nds22.
     sums_with_nds — как в elba_create_bill (по умолчанию НДС сверху цены).
+    Основание — reason_name, reason_number, reason_date, как в elba_create_act.
     УПД по выставленному счёту — elba_upd_from_bill."""
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate, upd=True)
     sums = _sums_with_nds(with_nds, sums_with_nds)
+    upd_date = _iso_date(upd_date, "upd_date")
+    reason_name, reason_number, reason_date = _reason(reason_name, reason_number, reason_date)
     org = _org()
     body = {
         "date": upd_date or date.today().isoformat(),
@@ -1231,6 +1274,7 @@ def elba_upd_from_bill(
     """УПД по выставленному счёту: позиции, клиент, банковский счёт и НДС берутся из счёта, основание — «Счёт № от».
     Счёт с НДС даёт УПД со счётом-фактурой (статус 1), без НДС — статус 2.
     product_type — service (по умолчанию) или product для всех позиций. Второй УПД по счёту — allow_duplicate=true."""
+    upd_date = _iso_date(upd_date, "upd_date")
     with _exclusive():
         bill, body = _from_bill(bill_id, "upd", allow_duplicate)
         for i in body["warehouseItems"]:
@@ -1406,6 +1450,7 @@ def elba_repeat_bill(
     items — заменить позиции (формат elba_create_bill). Без items позиции копируются — проверьте названия:
     в них может остаться прошлый месяц. placeholders — переопределить теги шаблона поверх тегов исходного счёта.
     bill_date — по умолчанию сегодня. Дубли ловятся как в elba_create_bill."""
+    bill_date = _iso_date(bill_date, "bill_date")
     bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}")[1]
     src = bill.get("warehouseItems") or []
     if not bill.get("contractorId"):
