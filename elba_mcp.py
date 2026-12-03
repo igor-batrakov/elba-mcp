@@ -1275,28 +1275,64 @@ def _link_keys(prefix: str) -> tuple[str, str, str]:
     return f"{prefix}Link", f"{prefix}LinkId", f"{prefix}LinkPublished"
 
 
-@_tool(_CREATE, hint="ссылка могла создаться — повторный вызов создаст ещё одну")
-def elba_document_link(document_id: str, with_signatures: bool = True, qr_payment: bool = True) -> dict:
+def _is_bill(org: str, document_id: str, slot: tuple[str, str] | None) -> bool:
+    """Счёт ли документ: по журналу, иначе — отдаёт ли его Эльба как счёт. QR-оплата есть только у счетов:
+    на акте или УПД isQrCodeEnabled=true даёт HTTP 400."""
+    if slot is not None:
+        return slot[1] == ""
+    code, _ = _request("GET", f"/organizations/{org}/bills/{document_id}", accept=(404,))
+    return code != 404
+
+
+def _existing_link_id(res: object) -> str | None:
+    """Эльба на повторное создание отвечает 409 с id уже созданной ссылки."""
+    if isinstance(res, dict):
+        return res.get("id") or res.get("linkId")
+    if isinstance(res, str) and res.strip().strip('"'):
+        return res.strip().strip('"')
+    return None
+
+
+@_tool(_CREATE, hint="ссылка могла создаться — повторный вызов вернёт её же")
+def elba_document_link(document_id: str, with_signatures: bool = True, qr_payment: bool | None = None) -> dict:
     """Публичная ссылка на счёт, акт или УПД — её отправляют клиенту, по ней документ открывается и скачивается в PDF.
-    with_signatures — с печатью и подписью; qr_payment — оплата по QR (только для счетов).
+    with_signatures — с печатью и подписью (их нужно загрузить в Эльбе, иначе HTTP 400).
+    qr_payment — оплата по QR, только для счетов; по умолчанию включена у счёта и выключена у акта и УПД.
+    Ссылка у документа одна: если она уже есть, возвращается она (existing=true) с прежними настройками.
     Ссылка на счёт (а также на созданные по нему акт или УПД) сохраняется в журнале."""
+    org = _org()
+    try:
+        with _journal(write=False) as j:
+            slot = _find_link_slot(j["bills"], document_id)
+    except Exception:
+        slot = None  # журнал — вспомогательный: тип документа узнаем у Эльбы
+    if qr_payment is None:
+        qr_payment = _is_bill(org, document_id, slot)
     body = {
         "documentId": document_id,
         "published": True,
         "withSignatures": with_signatures,
         "isQrCodeEnabled": qr_payment,
     }
-    res = _request("POST", f"/organizations/{_org()}/document-links", body)[1]
+    code, res = _request("POST", f"/organizations/{org}/document-links", body, accept=(409,))
+    if code == 409:
+        link_id = _existing_link_id(res)
+        if not link_id:
+            raise ElbaError(f"ссылка на документ уже есть, но Эльба не вернула её id: {str(res)[:300]}")
+        url = (_request("GET", f"/organizations/{org}/document-links/{link_id}")[1] or {}).get("url")
+        res = {"id": link_id, "url": url, "existing": True,
+               "warning": "ссылка создана раньше и сохранила прежние настройки (печать, QR, публикация); "
+                          "если её снимали с публикации — верните elba_link_publish(published=true)"}
     try:
-        if res.get("url"):
-            with _journal(write=False) as j:
-                slot = _find_link_slot(j["bills"], document_id)
-            if slot is not None:
-                bid, prefix = slot
-                k_url, k_id, k_pub = _link_keys(prefix)
-                with _journal() as j:
-                    if bid in j["bills"]:
-                        j["bills"][bid].update({k_url: res["url"], k_id: res.get("id"), k_pub: True})
+        if res.get("url") and slot is not None:
+            bid, prefix = slot
+            k_url, k_id, k_pub = _link_keys(prefix)
+            with _journal() as j:
+                if bid in j["bills"]:
+                    upd = {k_url: res["url"], k_id: res.get("id")}
+                    if code != 409:  # у прежней ссылки публикация неизвестна
+                        upd[k_pub] = True
+                    j["bills"][bid].update(upd)
     except Exception:
         pass  # ссылка важнее журнала
     return res
@@ -1316,23 +1352,30 @@ def elba_link_publish(
     link_id: str | None = None,
     published: bool = False,
     with_signatures: bool = True,
-    qr_payment: bool = True,
+    qr_payment: bool | None = None,
 ) -> dict:
     """Снять публичную ссылку с публикации (published=false, по умолчанию) или вернуть её (published=true).
     Снимать, когда счёт отменён: иначе клиент откроет и оплатит его по старой ссылке.
     link_id — из elba_document_link; для счёта, акта или УПД из журнала достаточно document_id.
-    API не отдаёт текущие настройки ссылки, поэтому with_signatures и qr_payment задаются заново."""
+    API не отдаёт текущие настройки ссылки, поэтому with_signatures и qr_payment задаются заново;
+    qr_payment по умолчанию — как в elba_document_link (у счёта включена, у акта и УПД выключена)."""
     slot, entry = None, None
     if document_id:
         with _journal(write=False) as j:
             slot = _find_link_slot(j["bills"], document_id)
             if slot:
                 entry = dict(j["bills"][slot[0]])
+    elif link_id:
+        slot = _bill_by_link(link_id)  # ссылка из журнала: известно, на какой документ
     if not link_id and slot and entry:
         k_url, k_id, _ = _link_keys(slot[1])
         link_id = entry.get(k_id) or _link_id(entry.get(k_url))
     if not link_id:
         raise ElbaError("не знаю id ссылки: укажите link_id (его вернул elba_document_link)")
+    if qr_payment is None:
+        if slot is None and not document_id:
+            raise ElbaError("ссылки нет в журнале — укажите document_id или qr_payment (true только для счёта)")
+        qr_payment = _is_bill(_org(), document_id, slot)
     body = {"isPublished": published, "withSignatures": with_signatures, "isQrCodeEnabled": qr_payment}
     _request("PUT", f"/organizations/{_org()}/document-links/{link_id}", body)
     out = {"linkId": link_id, "published": published}

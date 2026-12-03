@@ -1103,6 +1103,52 @@ def test_second_act_drops_link_of_first(env):
     assert len(f.posts) == puts
 
 
+def test_link_qr_only_for_bills_and_existing_link(env):
+    s, f, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    act = s.elba_act_from_bill("B1")
+    sent = []
+    real = f.__call__
+
+    def spy(method, path, body=None, query=None, accept=()):
+        if method in ("POST", "PUT") and "/document-links" in path:
+            sent.append((method, body))
+        return real(method, path, body, query, accept)
+
+    s._request = spy
+    s.elba_document_link("B1")
+    s.elba_document_link(act["id"])
+    assert [b["isQrCodeEnabled"] for _, b in sent] == [True, False]
+    # документ не из журнала: тип узнаётся у Эльбы (404 на bills — не счёт)
+    f.add_bill("B9", 500)
+    s.elba_document_link("B9")
+    s.elba_document_link("D77")
+    assert [b["isQrCodeEnabled"] for _, b in sent[2:]] == [True, False]
+    # снятие с публикации: QR по типу документа, явный qr_payment сильнее
+    s.elba_link_publish(act["id"])
+    s.elba_link_publish("B1", qr_payment=False)
+    assert [b["isQrCodeEnabled"] for _, b in sent[4:]] == [False, False]
+    s.elba_link_publish(link_id=journal(tmp)["bills"]["B1"]["linkId"], published=True)
+    assert sent[-1][1]["isQrCodeEnabled"] is True
+    with pytest.raises(s.ElbaError, match="qr_payment"):
+        s.elba_link_publish(link_id="L-unknown")
+
+    # ссылка уже есть: 409 с id — дочитываем адрес, а не падаем
+    def conflict(method, path, body=None, query=None, accept=()):
+        if method == "POST" and path.endswith("/document-links"):
+            assert 409 in accept
+            return 409, {"id": "L-OLD"}
+        if method == "GET" and path.endswith("/document-links/L-OLD"):
+            return 200, {"url": "https://elba.example/doc/old"}
+        return real(method, path, body, query, accept)
+
+    s._request = conflict
+    r = s.elba_document_link("B1")
+    assert r["existing"] and r["id"] == "L-OLD" and r["url"].endswith("/old") and "elba_link_publish" in r["warning"]
+    e = journal(tmp)["bills"]["B1"]
+    assert e["linkId"] == "L-OLD" and e["link"].endswith("/old") and e["linkPublished"] is True  # прежнее значение
+
+
 def test_get_bill_by_link_id(env, monkeypatch):
     s, _, _ = env
     s.elba_create_bill("C1", ITEM)
@@ -1475,7 +1521,7 @@ def test_unexpected_exception_text_reaches_mcp_client(env):
         raise RuntimeError("сбой PUT")
 
     s._request = put_fails
-    msg = anyio.run(call, "elba_link_publish", {"link_id": "L1", "published": False})
+    msg = anyio.run(call, "elba_link_publish", {"link_id": "L1", "published": False, "qr_payment": False})
     assert "публикация ссылки могла измениться" in msg and "документ мог создаться" not in msg
 
 
