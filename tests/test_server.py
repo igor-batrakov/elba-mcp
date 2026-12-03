@@ -1107,7 +1107,8 @@ def test_prompts(env):
     text = s.elba_invoice("ООО Ромашка", "доработка сайта", "40 000")
     assert "ООО Ромашка" in text and "elba_create_bill" in text and "не отправляй" in text
     close = s.elba_close_work("114")
-    assert "elba_act_from_bill" in close and "даже если счёт оплачен" in close and "elba_report(number=" in close
+    assert "elba_act_from_bill" in close and "даже если счёт оплачен" in close and "elba_get_bill по номеру" in close
+    assert "elba_get_contractor" in close and "terminated" in text
     assert "14" in s.elba_remind_debtors(14)
 
 
@@ -1221,6 +1222,30 @@ def test_link_qr_only_for_bills_and_existing_link(env):
     assert r["existing"] and r["id"] == "L-OLD" and r["url"].endswith("/old") and "elba_link_publish" in r["warning"]
     e = journal(tmp)["bills"]["B1"]
     assert e["linkId"] == "L-OLD" and e["link"].endswith("/old") and e["linkPublished"] is True  # прежнее значение
+
+
+def test_get_bill_by_number(env, monkeypatch):
+    s, f, tmp = env
+    s.elba_create_bill("C1", ITEM)  # №101
+    s.elba_create_bill("C2", [{"name": "x", "price": 5}])  # №102
+    r = s.elba_get_bill(" 101 ")
+    assert r["id"] == "B1"
+    assert r["webEditUrl"].endswith("EditDocument?id=B1&type=Bill") and "scope" not in r["webEditUrl"]
+    assert "webEditUrl" not in journal(tmp)["bills"]["B1"]
+    # тот же номер у двух счетов (новый год) — список, а не выбор
+    f.bills["B2"]["number"] = "101"
+    s.elba_get_bill("B2")
+    with pytest.raises(s.ElbaError, match="счетов с номером 101 в журнале 2") as e:
+        s.elba_get_bill("101")
+    assert "'B1'" in str(e.value) and "'B2'" in str(e.value)
+    # номера нет в журнале — подсказка про elba_track_bill
+    with pytest.raises(s.ElbaError, match="elba_track_bill"):
+        s.elba_get_bill("555")
+    # UUID ищется как id, без подсказки про номер
+    uid = "1234abcd-0000-4000-8000-000000000000"
+    with pytest.raises(s.ElbaError) as e:
+        s.elba_get_bill(uid)
+    assert "elba_track_bill" not in str(e.value)
 
 
 def test_get_bill_by_link_id(env, monkeypatch):

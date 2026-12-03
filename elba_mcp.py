@@ -22,6 +22,7 @@ import os
 import sys
 import time
 import urllib.error
+import uuid
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +44,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import StrictFloat, StrictInt  # pydantic — основа mcp SDK, отдельной зависимостью не объявлен
 
-__version__ = "0.1.4"  # единственное место версии: pyproject.toml читает её отсюда
+__version__ = "0.1.5"  # единственное место версии: pyproject.toml читает её отсюда
 
 BASE = "https://elba-api.kontur.ru/v1"
 HERE = Path(__file__).resolve().parent
@@ -678,6 +679,9 @@ def _sum(values: list) -> float | None:
 _INSTRUCTIONS = (
     "Контур.Эльба: через сервер выставляются настоящие финансовые документы клиентам.\n"
     "- Перед elba_create_contractor проверьте клиента по ИНН (elba_find_contractor); реквизиты по ИНН — elba_lookup_inn.\n"
+    "- Email и телефон клиента — в elba_get_contractor: elba_find_contractor контактов не отдаёт.\n"
+    "- Счёт по номеру — elba_get_bill(\"<номер>\") (ищет в журнале). Менять счёт API не умеет: webEditUrl из elba_get_bill — "
+    "редактор в Эльбе для владельца, не для клиента; после правки — снова elba_get_bill.\n"
     "- До создания счёта, акта или УПД покажите пользователю клиента, позиции, сумму, НДС (ставка; в том числе или сверху цены), дату, шаблон и значения тегов шаблона и дождитесь подтверждения.\n"
     "- При with_nds=true всегда явно указывайте nds_rate (общий или у каждой позиции).\n"
     "- Письма клиентам со ссылками создавайте только черновиками — не отправляйте сами."
@@ -737,7 +741,8 @@ def elba_templates() -> list[dict]:
 
 @_tool(_READ)
 def elba_find_contractor(inn: str | None = None, name: str | None = None, kpp: str | None = None) -> list[dict]:
-    """Найти контрагента в Эльбе по ИНН (надёжнее) и/или названию."""
+    """Найти контрагента в Эльбе по ИНН (надёжнее) и/или названию.
+    Контактов (email, телефон) поиск не отдаёт — они в elba_get_contractor по id."""
     flt = {k: v.strip() for k, v in {"inn": inn, "name": name, "kpp": kpp}.items() if v and v.strip()}
     if not flt:
         raise ElbaError("укажите inn или name")
@@ -890,14 +895,33 @@ def _create_bill(contractor_id, items, bill_date, number, comment, with_nds, nds
     return out
 
 
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _bills_by_number(number: str) -> list[dict]:
+    """Счета журнала с этим номером — кратко, для выбора пользователем."""
+    with _journal(write=False) as j:
+        return [{"id": bid, **{k: e.get(k) for k in ("number", "date", "contractor", "total", "status", "project")}}
+                for bid, e in j["bills"].items() if str(e.get("number") or "").strip() == number]
+
+
 @_tool(_READ)
 def elba_get_bill(bill_id: str) -> dict:
     """Счёт по id: номер, позиции, сумма, заполненные теги шаблона (placeholderItems и словарь placeholders)
     и статус оплаты (notPaid, paid, partiallyPaid, rejected, overdue).
     total — null, если Эльба не вернула сумму хотя бы одной позиции. Счёт из журнала обновляется в журнале.
-    Вместо id счёта можно передать id или адрес его публичной ссылки из журнала."""
+    Вместо id можно передать номер счёта (ищется в журнале; несколько счетов с этим номером — ошибка со списком)
+    или id либо адрес публичной ссылки на счёт из журнала.
+    webEditUrl — редактор счёта в Эльбе для владельца, НЕ для клиента: API не умеет менять счёт, правка — там;
+    после правки вызовите elba_get_bill снова, чтобы обновить журнал."""
+    value = bill_id.strip()
     try:
-        found = _bill_by_link(bill_id.strip())
+        found = _bill_by_link(value)
     except Exception:
         found = None  # журнал — вспомогательный: без него счёт ищется по id как есть
     if found:
@@ -906,8 +930,28 @@ def elba_get_bill(bill_id: str) -> dict:
             name = {"act": "акта", "upd": "УПД"}[kind]
             raise ElbaError(f"{bill_id} — ссылка на документ {name} по счёту {bid}, а не id счёта; "
                             f"счёт — elba_get_bill(\"{bid}\")")
-        bill_id = bid
-    bill = _fetch_bill(bill_id)
+        value = bid
+    elif not _is_uuid(value):
+        try:
+            hits = _bills_by_number(value)
+        except Exception:
+            hits = []  # журнал не читается — ищем как id
+        if len(hits) > 1:
+            # номера не уникальны (нумерация сбрасывается по годам): молча выбранный счёт мог быть не тем
+            raise ElbaError(f"счетов с номером {value} в журнале {len(hits)}: {hits} — "
+                            "уточните у пользователя, какой, и передайте его id")
+        if hits:
+            value = hits[0]["id"]
+    try:
+        bill = _fetch_bill(value)
+    except ElbaError as e:
+        if _is_uuid(value):
+            raise
+        raise ElbaError(f"{e}. Счёта с номером {value} нет в журнале — если он выставлен в Эльбе вручную, "
+                        "добавьте его elba_track_bill по id (id — в адресе счёта в Эльбе)") from None
+    bill_id = value
+    bill["webEditUrl"] = ("https://elba.kontur.ru/Business/Documents/DocumentEditing/EditDocument"
+                          f"?id={urllib.parse.quote(bill_id)}&type=Bill")
     try:
         if _tracked(bill_id) is not None:
             _track(bill)
@@ -1529,7 +1573,8 @@ def elba_invoice(client: str, work: str, amount: str) -> str:
     return f"""Выстави счёт в Контур.Эльбе. Клиент: {client}. Работы: {work}. Сумма: {amount}.
 
 1. Найди клиента: elba_find_contractor по ИНН, иначе по названию; несколько совпадений — спроси, какой.
-   Клиента нет — elba_lookup_inn по ИНН, покажи реквизиты и после подтверждения elba_create_contractor.
+   Клиента нет — elba_lookup_inn по ИНН, покажи реквизиты и после подтверждения elba_create_contractor;
+   terminated в ответе — деятельность прекращена: счёт не выставляй, скажи об этом.
 2. Шаблон — elba_templates (там же теги шаблона и их default); неясно, какой подходит, — спроси.
 3. До создания покажи клиента, позиции, сумму, НДС (ставка; в том числе или сверху цены), дату, шаблон и значения
    его тегов (если есть) и дождись подтверждения.
@@ -1545,14 +1590,16 @@ def elba_close_work(bill: str, document: str = "акт") -> str:
     """Акт или УПД по выставленному счёту и ссылка для клиента."""
     return f"""Закрой работы по счёту {bill} документом: {document}.
 
-1. Найди счёт: elba_report(number=...) по номеру (или elba_get_bill по id); нет в журнале — спроси id и добавь elba_track_bill.
+1. Найди счёт: elba_get_bill по номеру или id; несколько счетов с этим номером — спроси, какой;
+   нет в журнале — спроси id и добавь elba_track_bill.
 2. elba_get_bill: отменён (rejected) — остановись, документ не делай; не оплачен — предупреди об этом.
 3. До создания покажи клиента, позиции, сумму, основание (счёт № от), дату документа (по умолчанию сегодня),
    шаблон и значения его тегов (если есть, default — в elba_templates) и дождись подтверждения — всегда,
    даже если счёт оплачен.
 4. Акт — elba_act_from_bill (подтверждённые теги — явно в placeholders), УПД — elba_upd_from_bill. Уже создан — второй не делай, скажи об этом.
 5. elba_document_link на новый документ.
-6. Письмо со ссылкой — только черновиком, сам не отправляй."""
+6. Письмо со ссылкой — только черновиком, сам не отправляй. Адрес — из elba_get_contractor
+   (elba_find_contractor контактов не отдаёт)."""
 
 
 @mcp.prompt(title="Напомнить должникам")
@@ -1563,7 +1610,8 @@ def elba_remind_debtors(min_days: int = 7) -> str:
 1. elba_payment_news — что оплачено с прошлой проверки; elba_unpaid — кто должен.
 2. Для каждого счёта с days ≥ {min_days}: контакт — elba_get_contractor; остаток — total − paid
    (total или paid null — остаток не считай, сверь счёт в Эльбе); ссылка — link из elba_unpaid, если она не снята
-   (linkPublished false — спроси, вернуть ли её elba_link_publish); ссылки нет — elba_document_link.
+   (linkPublished false — спроси, вернуть ли её elba_link_publish); ссылки нет — спроси, создать ли её
+   elba_document_link, иначе в письме без ссылки.
 3. Вежливый черновик письма: номер и дата счёта, остаток, ссылка на оплату. Только черновики, не отправляй.
 4. Итог списком: клиент, счёт, остаток, дней, подготовлен ли черновик."""
 
