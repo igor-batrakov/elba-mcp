@@ -95,7 +95,9 @@ def _env(name: str) -> str | None:
 STATE = Path(_env("ELBA_STATE_DIR") or Path.home() / ".local/state/elba-mcp")
 
 
-def _request(method: str, path: str, body: dict | None = None, query: dict | None = None):
+def _request(method: str, path: str, body: dict | None = None, query: dict | None = None,
+             accept: tuple[int, ...] = ()):
+    """accept — HTTP-коды ошибок, которые вызывающий разбирает сам: они возвращаются, а не бросаются."""
     key = (_env("ELBA_API_KEY") or "").strip()
     if not key:
         raise ElbaError(f"нет ELBA_API_KEY ни в окружении, ни в {HERE / '.env'}")
@@ -105,11 +107,12 @@ def _request(method: str, path: str, body: dict | None = None, query: dict | Non
     url = BASE + path
     if query:
         url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
-    data = json.dumps(body).encode() if body is not None else None
+    # POST без тела — с пустым телом: без Content-Length часть серверов отвечает 411
+    data = json.dumps(body).encode() if body is not None else (None if method == "GET" else b"")
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("X-Kontur-ApiKey", key)
     req.add_header("Accept", "application/json")
-    if data is not None:
+    if body is not None:
         req.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -117,6 +120,11 @@ def _request(method: str, path: str, body: dict | None = None, query: dict | Non
             return r.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as e:
         text = e.read().decode(errors="replace")[:1000]
+        if e.code in accept:
+            try:
+                return e.code, json.loads(text) if text else None
+            except ValueError:
+                return e.code, text
         raise ElbaError(f"{method} {path}: HTTP {e.code} {text}") from None
     except (OSError, ValueError, http.client.HTTPException) as e:  # сеть, тайм-аут, обрыв, не-JSON
         hint = "" if method == "GET" else " — документ мог создаться, проверьте в Эльбе перед повтором"
@@ -407,13 +415,14 @@ def _exclusive():
 def _write_json(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".tmp")
     raw = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())  # иначе при сбое питания после replace журнал может оказаться пустым
     if os.name == "posix":
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
         os.chmod(tmp, 0o600)
-    else:
-        tmp.write_bytes(raw)
     os.replace(tmp, path)
 
 
@@ -424,8 +433,12 @@ def _journal(write: bool = True):
     path = STATE / f"journal-{_org()}.json"
     with _locked("journal.lock", shared=not write):
         # кодировка явно: на Windows по умолчанию cp1252, и русское имя клиента уронило бы запись
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        data.setdefault("bills", {})
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except ValueError as e:
+            raise ElbaError(f"журнал {path} повреждён ({e}) — восстановите его из резервной копии") from None
+        if not isinstance(data, dict) or not isinstance(data.setdefault("bills", {}), dict):
+            raise ElbaError(f"журнал {path} повреждён: ожидается объект с полем bills")
         data.setdefault("news_offset", None)
         yield data
         if write:
@@ -457,6 +470,12 @@ def _apply_bill_entry(j: dict, bill: dict, cname: str | None = None,
     if extra:
         fields.update(extra)
     entry = j["bills"].setdefault(bill["id"], {})
+    for kind in ("act", "upd"):
+        if fields.get(kind) and fields[kind] != entry.get(kind):
+            # новый акт или УПД: ссылка прежнего документа ему не принадлежит, иначе
+            # elba_link_publish по новому документу снял бы ссылку старого
+            for k in _link_keys(kind):
+                entry.pop(k, None)
     cid = fields["contractorId"]
     if cid and (cid != entry.get("contractorId") or "contractor" not in entry):
         entry.pop("contractor", None)  # имя прежнего клиента хуже, чем никакого
@@ -567,7 +586,7 @@ def _news(org: str, offset: int) -> list[dict]:
         news += batch
         if len(batch) < 1000:
             return news
-        offset = batch[-1]["id"] + 1  # offset — id новости, с которой читать
+        offset = max(n["id"] for n in batch) + 1  # offset — id новости, с которой читать
 
 
 def _latest_payments(org: str) -> dict:
@@ -587,7 +606,7 @@ def _latest_payments(org: str) -> dict:
     updates = {n["newsContent"]["billId"]: n["newsContent"]
                for n in news if n.get("newsType") == "billPaymentNews"}
     cached.update(updates)
-    new_offset = news[-1]["id"] + 1
+    new_offset = max(n["id"] for n in news) + 1
     try:
         with _journal() as j:
             cur_offset = j.get("payments_offset") if isinstance(j.get("payments_offset"), int) else 0
@@ -870,6 +889,33 @@ def elba_track_bill(bill_id: str, project: str | None = None) -> dict:
     return _track(_fetch_bill(bill_id), project)
 
 
+@_tool(ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True),
+       hint="запись журнала могла не удалиться — повторите вызов")
+def elba_untrack_bill(bill_id: str, force: bool = False) -> dict:
+    """Убрать счёт из журнала. Нужно, когда счёт удалён в Эльбе вручную: иначе он ломает долг в elba_unpaid
+    (debt null) и завышает elba_report. Счёт, который в Эльбе есть, убирается только с force=true —
+    отменённый (rejected) убирать не нужно, отчёты его не считают. Вернуть в журнал — elba_track_bill."""
+    entry = _tracked(bill_id)
+    if entry is None:
+        raise ElbaError(f"счёта {bill_id} нет в журнале")
+    code, bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}", accept=(404,))
+    if code != 404 and not force:
+        raise ElbaError(f"счёт №{bill.get('number')} есть в Эльбе (статус {bill.get('status')}) — "
+                        "из журнала убирается только удалённый; убрать всё равно — force=true")
+    with _journal() as j:
+        removed = j["bills"].pop(bill_id, None)
+    return {"id": bill_id, "removed": removed is not None, "deletedInElba": code == 404,
+            "entry": removed or entry}
+
+
+def _hint_404(errors: list[dict]) -> list[dict]:
+    """Счёт, удалённый в Эльбе вручную, навсегда даёт 404 — подсказать, как убрать его из журнала."""
+    for e in errors:
+        if "HTTP 404" in e["error"]:
+            e["hint"] = f"счёта нет в Эльбе — если он удалён, уберите его из журнала: elba_untrack_bill(\"{e['id']}\")"
+    return errors
+
+
 @_tool(_READ)
 def elba_unpaid(recheck_all: bool = False) -> dict:
     """Неоплаченные счета из журнала со статусом из Эльбы и оплаченной частью из ленты оплат.
@@ -900,7 +946,7 @@ def elba_unpaid(recheck_all: bool = False) -> dict:
     return {
         "bills": rows,
         "debt": round(sum(r["total"] - r["paid"] for r in rows), 2) if known else None,
-        "errors": errors,
+        "errors": _hint_404(errors),
     }
 
 
@@ -961,19 +1007,24 @@ def elba_report(
         "total": summary(rows),
         "byProject": [{"project": p, **summary([r for r in rows if r.get("project") == p])} for p in projects],
         "bills": rows,
-        "errors": errors,
+        "errors": _hint_404(errors),
     }
 
 
 @_tool(_CREATE, hint="отметка ленты оплат не сдвинулась — повторите вызов")
 def elba_payment_news() -> dict:
     """Оплаты по счетам с прошлой проверки (лента новостей Эльбы): счёт, статус, сумма счёта и сколько пришло.
-    Обновляет статусы в журнале. Первый вызов только ставит отметку в конец ленты — история не выводится."""
+    Обновляет статусы в журнале. Первый вызов включает ленту в Эльбе и ставит отметку в её конец — история не выводится."""
     org = _org()
     with _exclusive():
         with _journal(write=False) as j:
             start = j.get("news_offset")
             known = {bid: dict(e) for bid, e in j["bills"].items()}
+        if start is None:
+            # включатель накопления ленты (не вебхук); повторный вызов отвечает 204 и ленту не трогает
+            # (проверено на живом API 04.12.2026) — вызывается при первой отметке; сбой — ошибка без отметки,
+            # чтобы следующий вызов включил ленту снова, а не ждал оплат из выключенной
+            _request("POST", f"/organizations/{org}/document-news/subscription")
         news = _news(org, start or 0)
         payments = [n["newsContent"] for n in news if n.get("newsType") == "billPaymentNews"]
         out, cname_cache = [], {}
@@ -999,7 +1050,7 @@ def elba_payment_news() -> dict:
                 entry = j["bills"].get(p["billId"])
                 if entry is not None:
                     entry.update(status=p["billStatus"], total=p["billSum"], paid=p["relatedPaymentsSum"])
-            j["news_offset"] = news[-1]["id"] + 1 if news else (start or 0)
+            j["news_offset"] = max(n["id"] for n in news) + 1 if news else (start or 0)
     if start is None:
         return {"initialized": True, "skipped": len(news),
                 "message": "отметка поставлена в конец ленты; следующий вызов покажет новые оплаты"}

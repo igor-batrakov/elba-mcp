@@ -35,11 +35,12 @@ class Fake:
 
     def __init__(self):
         self.bills, self.posts, self.news, self.contractors, self.n = {}, [], [], [], 0
+        self.subscriptions, self.error = 0, RuntimeError  # error — ElbaError модуля, ставит фикстура env
         # GET document-templates/{id} не моделируется: в Эльбе он отвечает 404 на системные шаблоны
         self.templates = {tid: {"id": tid, "name": tid, "documentType": "bill", "withFacture": True,
                                 "placeholders": []} for tid in ("T1", "T_EMPTY")}
 
-    def __call__(self, method, path, body=None, query=None):
+    def __call__(self, method, path, body=None, query=None, accept=()):
         p = re.sub(r"^/organizations/[^/]+", "", path)
         if method == "GET" and p == "/bank-accounts":
             return 200, {"bankAccounts": [{"id": "ACC", "closed": False}]}
@@ -82,7 +83,12 @@ class Fake:
             self.bills[bid] = bill
             return 201, {"id": bid}
         if method == "GET" and p.startswith("/bills/"):
-            return 200, json.loads(json.dumps(self.bills[p.split("/")[-1]]))
+            bid = p.split("/")[-1]
+            if bid not in self.bills:  # удалён в Эльбе
+                if 404 in accept:
+                    return 404, {"message": "not found"}
+                raise self.error(f"GET {path}: HTTP 404")
+            return 200, json.loads(json.dumps(self.bills[bid]))
         if method == "POST" and p in ("/acts", "/universal-transfer-documents"):
             self.posts.append((p, body))
             return 201, {"id": f"D{len(self.posts)}"}
@@ -91,6 +97,10 @@ class Fake:
                          "url": "https://elba.example/doc/" + body["documentId"]}
         if method == "PUT" and p.startswith("/document-links/"):
             self.posts.append((p, body))
+            return 204, None
+        if method == "POST" and p == "/document-news/subscription":
+            assert body is None
+            self.subscriptions += 1
             return 204, None
         if method == "GET" and p == "/document-news":
             return 200, {"news": [n for n in self.news if n["id"] >= query["offset"]][:query["limit"]]}
@@ -118,6 +128,7 @@ def env(tmp_path, monkeypatch):
     s.HERE = tmp_path
     s._org = lambda: "ORG"
     f = Fake()
+    f.error = s.ElbaError
     s._request = f
     return s, f, tmp_path
 
@@ -293,10 +304,11 @@ def test_mcp_tools_annotations_schemas_and_instructions(env):
     s, f, _ = env
     assert s.mcp.instructions and "черновиками" in s.mcp.instructions and "nds_rate" in s.mcp.instructions
     tools = {t.name: t for t in asyncio.run(s.mcp.list_tools())}
-    assert len(tools) == 19
+    assert len(tools) == 20
     for name, t in tools.items():
         assert t.annotations is not None, f"нет annotations у {name}"
-        assert t.annotations.destructive_hint is False
+        # удаляет только запись журнала — клиент должен спросить подтверждение
+        assert t.annotations.destructive_hint is (name == "elba_untrack_bill")
     read_only = {n for n, t in tools.items() if t.annotations.read_only_hint}
     assert read_only == {
         "elba_organizations", "elba_templates", "elba_find_contractor", "elba_get_contractor",
@@ -304,7 +316,7 @@ def test_mcp_tools_annotations_schemas_and_instructions(env):
     }
     non_ro_idempotent = {n for n, t in tools.items()
                          if not t.annotations.read_only_hint and t.annotations.idempotent_hint}
-    assert non_ro_idempotent == {"elba_track_bill", "elba_link_publish"}
+    assert non_ro_idempotent == {"elba_track_bill", "elba_link_publish", "elba_untrack_bill"}
     assert tools["elba_document_link"].annotations.idempotent_hint is False
     # JSON Schema для items и nds_rate типизирована и запрещает лишние поля
     bill_schema = tools["elba_create_bill"].input_schema
@@ -369,7 +381,10 @@ def test_journal_failure_keeps_id(env):
     (tmp / "journal-ORG.json").write_text("[]", encoding="utf-8")
     r = s.elba_create_bill("C2", ITEM, allow_duplicate=True)
     assert r["id"] == "B2" and "journalWarning" in r
-    with pytest.raises(AttributeError):  # журнал не прочитать — проверка дублей невозможна, POST не уходит
+    with pytest.raises(s.ElbaError, match="повреждён"):  # проверка дублей невозможна, POST не уходит
+        s.elba_create_bill("C3", ITEM)
+    (tmp / "journal-ORG.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(s.ElbaError, match="повреждён"):
         s.elba_create_bill("C3", ITEM)
     assert len(f.bills) == 2
 
@@ -377,6 +392,56 @@ def test_journal_failure_keeps_id(env):
     s._track = fails("диск")
     r = s.elba_create_bill("C4", ITEM)
     assert r["id"] == "B3" and "journalWarning" in r
+
+
+def test_journal_write_is_fsynced(env, monkeypatch):
+    s, _, tmp = env
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(s.os, "fsync", lambda fd: (synced.append(fd), real(fd)))
+    s.elba_create_bill("C1", ITEM)
+    assert synced and "B1" in journal(tmp)["bills"]
+
+
+def test_untrack_deleted_bill(env):
+    s, f, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    s.elba_create_bill("C2", ITEM)
+    # счёт есть в Эльбе — без force не убирается
+    with pytest.raises(s.ElbaError, match="force=true"):
+        s.elba_untrack_bill("B1")
+    del f.bills["B2"]  # удалён в вебе
+    r = s.elba_unpaid()
+    assert r["debt"] is None and r["errors"][0]["id"] == "B2" and "elba_untrack_bill" in r["errors"][0]["hint"]
+    r = s.elba_untrack_bill("B2")
+    assert r["removed"] and r["deletedInElba"] and "B2" not in journal(tmp)["bills"]
+    assert s.elba_unpaid()["debt"] == 40000
+    with pytest.raises(s.ElbaError, match="нет в журнале"):
+        s.elba_untrack_bill("B2")
+    r = s.elba_untrack_bill("B1", force=True)
+    assert r["removed"] and not r["deletedInElba"] and journal(tmp)["bills"] == {}
+
+
+def test_payment_news_subscribes_once(env):
+    s, f, _ = env
+    assert s.elba_payment_news()["initialized"] and f.subscriptions == 1
+    s.elba_payment_news()
+    assert f.subscriptions == 1
+
+
+def test_payment_news_subscription_failure_keeps_cursor_unset(env, monkeypatch):
+    s, f, tmp = env
+    real = s._request
+    def failing(method, path, *a, **k):
+        if path.endswith("/subscription"):
+            raise s.ElbaError("POST subscription: HTTP 402")
+        return real(method, path, *a, **k)
+    s._request = failing
+    with pytest.raises(s.ElbaError, match="402"):
+        s.elba_payment_news()
+    assert not (tmp / "journal-ORG.json").exists() or journal(tmp).get("news_offset") is None
+    s._request = real
+    assert s.elba_payment_news()["initialized"] and f.subscriptions == 1
 
 
 # --- акт и УПД ---
@@ -1021,6 +1086,21 @@ def test_act_and_upd_links_in_journal(env, monkeypatch):
     monkeypatch.setattr(s, "_write_json", spy_write)
     s.elba_document_link("UNKNOWN9")
     assert writes == 0
+
+
+def test_second_act_drops_link_of_first(env):
+    s, f, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    first = s.elba_act_from_bill("B1")
+    s.elba_document_link(first["id"])
+    assert journal(tmp)["bills"]["B1"]["actLinkId"]
+    second = s.elba_act_from_bill("B1", allow_duplicate=True)
+    e = journal(tmp)["bills"]["B1"]
+    assert e["act"] == second["id"] and not any(k.startswith("actLink") for k in e)
+    puts = len(f.posts)
+    with pytest.raises(s.ElbaError, match="не знаю id ссылки"):  # ссылку первого акта не трогаем
+        s.elba_link_publish(second["id"])
+    assert len(f.posts) == puts
 
 
 def test_get_bill_by_link_id(env, monkeypatch):
