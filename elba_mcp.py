@@ -545,6 +545,10 @@ def _track(bill: dict, project: str | None = None, only_existing: bool = False, 
                 return None
             old = (j.get("untracked") or {}).pop(bill["id"], None)
             if isinstance(old, dict):
+                for prefix in ("", "act", "upd"):  # пока счёт был вне журнала, ссылку могли снять
+                    k_pub = _link_keys(prefix)[2]
+                    if k_pub in old:
+                        old[k_pub] = None
                 j["bills"][bill["id"]] = old
         return _apply_bill_entry(j, bill, cname=cname, project=project, extra=extra)
 
@@ -636,7 +640,9 @@ def _latest_payments(org: str) -> dict:
     cached, start_offset = {}, 0
     try:
         with _journal(write=False) as j:
-            if isinstance(j.get("payments"), dict) and isinstance(j.get("payments_offset"), int):
+            # кэш до 0.1.5 мог взять не последнюю новость (без сортировки по id) — читаем ленту заново
+            if (isinstance(j.get("payments"), dict) and isinstance(j.get("payments_offset"), int)
+                    and j.get("paymentsSorted")):
                 cached = dict(j["payments"])
                 start_offset = j["payments_offset"]
     except Exception:
@@ -651,8 +657,11 @@ def _latest_payments(org: str) -> dict:
     try:
         with _journal() as j:
             cur_offset = j.get("payments_offset") if isinstance(j.get("payments_offset"), int) else 0
+            rebuild = start_offset == 0 and not j.get("paymentsSorted")
+            if rebuild:  # полный срез с 0 заменяет старый кэш целиком
+                j["payments"], j["payments_offset"], j["paymentsSorted"] = updates, new_offset, True
             # пишем только при монотонном росте, когда наш срез перекрывает cur_offset целиком
-            if start_offset <= cur_offset < new_offset:
+            elif start_offset <= cur_offset < new_offset:
                 saved = j.get("payments") if isinstance(j.get("payments"), dict) else {}
                 saved.update(updates)
                 j["payments"] = saved
@@ -964,14 +973,16 @@ def elba_get_bill(bill_id: str) -> dict:
     bill_id = value
     bill["webEditUrl"] = ("https://elba.kontur.ru/Business/Documents/DocumentEditing/EditDocument"
                           f"?id={urllib.parse.quote(bill_id)}&type=Bill")
+    journal_ok = True
     try:
         _track(bill, only_existing=True)
     except Exception:
-        pass  # журнал — вспомогательный: его сбой не должен скрыть счёт, в том числе только что созданный
+        journal_ok = False  # журнал — вспомогательный: его сбой не должен скрыть счёт, в том числе только что созданный
     if by_number and str(bill.get("number") or "").strip() != by_number:
         # номер в журнале устарел (счёт перенумеровали в Эльбе) — не выдавать другой счёт за запрошенный
+        state = "журнал обновлён" if journal_ok else "журнал обновить не удалось"
         raise ElbaError(f"в журнале счёт {bill_id} записан под №{by_number}, а в Эльбе у него №{bill.get('number')} — "
-                        "журнал обновлён; уточните у пользователя, какой счёт нужен")
+                        f"{state}; уточните у пользователя, какой счёт нужен")
     return bill
 
 
@@ -1475,7 +1486,7 @@ def elba_link_publish(
             slot = _find_link_slot(j["bills"], document_id)
             if slot:
                 entry = dict(j["bills"][slot[0]])
-    elif link_id and qr_payment is None:
+    elif link_id:  # и при явном qr_payment: linkPublished в журнале должен обновиться
         try:
             slot = _bill_by_link(link_id)  # ссылка из журнала: известно, на какой документ
         except Exception:

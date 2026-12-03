@@ -1323,6 +1323,40 @@ def test_old_journal_with_cursor_subscribes(env):
     assert f.subscriptions == 1
 
 
+def test_old_payments_cache_rebuilt_once(env):
+    s, f, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    f.pay("B1", "partiallyPaid", 300)
+    f.pay("B1", "partiallyPaid", 700)
+    # кэш до 0.1.5: устаревшая сумма и курсор в конце ленты
+    j = journal(tmp)
+    j.update(payments={"B1": {**f.news[0]["newsContent"]}}, payments_offset=2)
+    (tmp / "journal-ORG.json").write_text(json.dumps(j), encoding="utf-8")
+    assert s._latest_payments("ORG")["B1"]["relatedPaymentsSum"] == 700
+    j = journal(tmp)
+    assert j["paymentsSorted"] is True and j["payments_offset"] == 2
+    f.news.clear()  # дальше — только из кэша
+    assert s._latest_payments("ORG")["B1"]["relatedPaymentsSum"] == 700
+
+
+def test_link_publish_explicit_qr_updates_journal(env):
+    s, _, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    link = s.elba_document_link("B1")
+    s.elba_link_publish(link_id=link["id"], qr_payment=False)
+    assert journal(tmp)["bills"]["B1"]["linkPublished"] is False
+
+
+def test_track_restores_link_publication_as_unknown(env):
+    s, _, tmp = env
+    s.elba_create_bill("C1", ITEM)
+    s.elba_document_link("B1")
+    s.elba_untrack_bill("B1", force=True)
+    s.elba_track_bill("B1")
+    e = journal(tmp)["bills"]["B1"]
+    assert e["linkId"] and e["linkPublished"] is None
+
+
 def test_get_bill_by_link_id(env, monkeypatch):
     s, _, _ = env
     s.elba_create_bill("C1", ITEM)
