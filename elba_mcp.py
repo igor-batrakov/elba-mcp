@@ -1262,8 +1262,11 @@ def _closing_bill(bill_id: str, kind: str, allow_duplicate: bool) -> dict:
     """Счёт, по которому можно сделать акт или УПД: не закрыт таким же документом, не отменён, с контрагентом."""
     bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}")[1]
     with _journal(write=False) as j:  # id — из ответа Эльбы: им же помечается журнал; архив — _track вернёт запись из него
-        entry = j["bills"].get(bill["id"]) or (j.get("untracked") or {}).get(bill["id"])
-    if isinstance(entry, dict) and entry.get(kind) and not allow_duplicate:
+        entry = {**(j.get("untracked") or {}), **j["bills"]}.get(bill["id"], {})
+    if not isinstance(entry, dict):
+        raise ElbaError(f"запись счёта {bill.get('number') or bill_id} в журнале повреждена — не проверить, есть ли уже "
+                        "такой документ; восстановите журнал из резервной копии")
+    if entry.get(kind) and not allow_duplicate:
         raise ElbaError(f"по счёту {entry.get('number')} уже создан документ {entry[kind]}. "
                         "Если нужен второй — allow_duplicate=true")
     if bill.get("status") == "rejected":

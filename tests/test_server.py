@@ -637,6 +637,12 @@ def test_closing_doc_duplicate_by_real_id_and_archive(env, monkeypatch, kind):
                 call()
         if step == "регистр":
             s.elba_untrack_bill("B1", force=True)
+    for broken in ("строка", "", None):  # повреждённая запись — отказ, а не создание без проверки дубля
+        with s._journal() as j:
+            j["bills"]["B1"] = broken
+        for call in (lambda: create("C1", ITEM, bill_id="B1"), lambda: from_bill("B1")):
+            with pytest.raises(s.ElbaError, match="повреждена"):
+                call()
     assert len(f.posts) == 1
 
 
