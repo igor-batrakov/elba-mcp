@@ -1183,6 +1183,8 @@ def elba_create_act(
     template_id: str | None = None,
     placeholders: dict[str, PlaceholderValue] | None = None,
     sums_with_nds: bool = False,
+    bill_id: str | None = None,
+    allow_duplicate: bool = False,
 ) -> dict:
     """Создать акт выполненных работ. items — как в elba_create_bill.
     При with_nds=true укажите общий nds_rate или "nds_rate" у каждой позиции — ставка сама не подставляется;
@@ -1191,7 +1193,9 @@ def elba_create_act(
     номер и дату основания без reason_name Эльба не принимает.
     bank_account_id — как в elba_create_bill. template_id — шаблон акта из elba_templates.
     placeholders — значения тегов шаблона (дефолты из ELBA_PLACEHOLDERS; незаполненный или лишний тег — ошибка).
-    Акт по выставленному счёту проще сделать elba_act_from_bill.
+    Акт с теми же позициями, что в счёте, — elba_act_from_bill. Позиции другие — передайте bill_id (id счёта): акт
+    отметится у счёта в журнале (его видит elba_report), основание «Счёт № от» и банковский счёт возьмутся из счёта,
+    если не заданы; клиент и НДС должны совпадать со счётом. Второй акт по тому же счёту — allow_duplicate=true.
     Банк заказчика в акте остаётся пустым, даже если счёт есть в карточке клиента: API его не принимает. Нужен —
     владелец открывает акт в Эльбе («Редактировать» → «Сохранить») до отправки клиенту и проверяет, что банк появился."""
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
@@ -1205,7 +1209,6 @@ def elba_create_act(
         "date": act_date or date.today().isoformat(),
         "number": number,
         "contractorId": contractor_id,
-        "bankAccountId": _bank_account(org, bank_account_id),
         "templateId": template_id,
         "placeholderItems": ph_items,
         "withNDS": with_nds,
@@ -1215,11 +1218,37 @@ def elba_create_act(
         "reasonDate": reason_date,
         "warehouseItems": rows,
     }
-    return _request("POST", f"/organizations/{org}/acts", {k: v for k, v in body.items() if v is not None})[1]
+    return _post_closing("act", "acts", body, with_nds, bank_account_id, bill_id, allow_duplicate)
 
 
-def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, dict]:
-    """Общая часть акта и УПД по счёту: клиент, банковский счёт, позиции, основание «Счёт № от»."""
+def _post_closing(kind: str, path: str, body: dict, with_nds: bool, bank_account_id: str | None,
+                  bill_id: str | None, allow_duplicate: bool) -> dict:
+    """Создать акт или УПД со своими позициями; с bill_id — ещё и отметить его у счёта в журнале."""
+    org = _org()
+    bill_id = (bill_id or "").strip()
+    if not bill_id:
+        body["bankAccountId"] = _bank_account(org, bank_account_id)
+        return _request("POST", f"/organizations/{org}/{path}", {k: v for k, v in body.items() if v is not None})[1]
+    with _exclusive():
+        bill = _closing_bill(bill_id, kind, allow_duplicate)
+        name = bill.get("number") or bill_id
+        if bill["contractorId"] != body["contractorId"]:
+            raise ElbaError(f"в счёте {name} другой контрагент ({bill['contractorId']}) — проверьте contractor_id и bill_id")
+        if bool(bill.get("withNDS")) != with_nds:
+            raise ElbaError(f"счёт {name} {'с НДС' if bill.get('withNDS') else 'без НДС'}, а документ — наоборот: "
+                            "проверьте with_nds")
+        body["bankAccountId"] = _bank_account(org, bank_account_id or bill.get("bankAccountId"))
+        if not body["reasonName"]:
+            body.update(_bill_reason(bill))
+        return _post_from_bill(bill, kind, path, body)
+
+
+def _bill_reason(bill: dict) -> dict:
+    return {"reasonName": "Счёт", "reasonNumber": bill.get("number"), "reasonDate": (bill.get("date") or "")[:10] or None}
+
+
+def _closing_bill(bill_id: str, kind: str, allow_duplicate: bool) -> dict:
+    """Счёт, по которому можно сделать акт или УПД: не закрыт таким же документом, не отменён, с контрагентом."""
     entry = _tracked(bill_id)
     if entry and entry.get(kind) and not allow_duplicate:
         raise ElbaError(f"по счёту {entry.get('number')} уже создан документ {entry[kind]}. "
@@ -1230,11 +1259,18 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
         raise ElbaError(f"счёт {bill.get('number') or bill_id} отменён — закрывающий документ по нему не создаётся")
     if not bill.get("contractorId"):
         raise ElbaError(f"в счёте {bill.get('number') or bill_id} нет контрагента — укажите его в Эльбе")
+    return bill
+
+
+def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, dict]:
+    """Общая часть акта и УПД по счёту: клиент, банковский счёт, позиции, основание «Счёт № от»."""
+    org = _org()
+    bill = _closing_bill(bill_id, kind, allow_duplicate)
     # Эльба отдаёт эти поля nullable; без них документ вышел бы без цены или единицы
     need = ("productName", "unitName", "quantity", "price") + (("ndsRate",) if bill.get("withNDS") else ())
     if any(i.get(k) is None for i in bill.get("warehouseItems") or [] for k in need):
         raise ElbaError(f"Эльба вернула позиции счёта без {', '.join(need)} — создайте документ "
-                        "elba_create_act / elba_create_upd с явными позициями")
+                        "elba_create_act / elba_create_upd с явными позициями и bill_id")
     items = [{k: v for k, v in {
         "productName": i.get("productName"),
         "unitName": i.get("unitName"),
@@ -1250,9 +1286,7 @@ def _from_bill(bill_id: str, kind: str, allow_duplicate: bool) -> tuple[dict, di
         "bankAccountId": bill.get("bankAccountId") or _no_bank_in_bill(org, bill),
         "sumsWithNDS": bill.get("sumsWithNds") if bill.get("withNDS") else None,
         "withDiscount": bill.get("withDiscount"),
-        "reasonName": "Счёт",
-        "reasonNumber": bill.get("number"),
-        "reasonDate": (bill.get("date") or "")[:10] or None,
+        **_bill_reason(bill),
         "warehouseItems": items,
     }
     return bill, body
@@ -1313,32 +1347,31 @@ def elba_create_upd(
     reason_date: str | None = None,
     bank_account_id: str | None = None,
     sums_with_nds: bool = False,
+    bill_id: str | None = None,
+    allow_duplicate: bool = False,
 ) -> dict:
     """Создать УПД. items — как в elba_create_bill, плюс "type": "service" (по умолчанию) или "product".
     with_nds — УПД со счётом-фактурой (статус 1), без — только передаточный документ (статус 2).
     nds_rate — ставка при with_nds (общая или у каждой позиции): withoutNds, nds0, nds5, nds10, nds20, nds22.
     sums_with_nds — как в elba_create_bill (по умолчанию НДС сверху цены).
     Основание — reason_name, reason_number, reason_date, как в elba_create_act.
-    УПД по выставленному счёту — elba_upd_from_bill."""
+    УПД с позициями счёта — elba_upd_from_bill; с другими позициями — bill_id и allow_duplicate, как в elba_create_act."""
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate, upd=True)
     sums = _sums_with_nds(with_nds, sums_with_nds)
     upd_date = _iso_date(upd_date, "upd_date")
     reason_name, reason_number, reason_date = _reason(reason_name, reason_number, reason_date)
-    org = _org()
     body = {
         "date": upd_date or date.today().isoformat(),
         "number": number,
         "status": "status1" if with_nds else "status2",
         "contractorId": contractor_id,
-        "bankAccountId": _bank_account(org, bank_account_id),
         "sumsWithNDS": sums,
         "reasonName": reason_name,
         "reasonNumber": reason_number,
         "reasonDate": reason_date,
         "warehouseItems": rows,
     }
-    path = f"/organizations/{org}/universal-transfer-documents"
-    return _request("POST", path, {k: v for k, v in body.items() if v is not None})[1]
+    return _post_closing("upd", "universal-transfer-documents", body, with_nds, bank_account_id, bill_id, allow_duplicate)
 
 
 @_tool(_CREATE)
@@ -1638,7 +1671,8 @@ def elba_close_work(bill: str, document: str = "акт") -> str:
 3. До создания покажи клиента, позиции, сумму, основание (счёт № от), дату документа (по умолчанию сегодня),
    шаблон и значения его тегов (если есть, default — в elba_templates) и дождись подтверждения — всегда,
    даже если счёт оплачен.
-4. Акт — elba_act_from_bill (подтверждённые теги — явно в placeholders), УПД — elba_upd_from_bill. Уже создан — второй не делай, скажи об этом.
+4. Акт — elba_act_from_bill (подтверждённые теги — явно в placeholders), УПД — elba_upd_from_bill.
+   Позиции отличаются от счёта — elba_create_act / elba_create_upd с bill_id этого счёта. Уже создан — второй не делай, скажи об этом.
 5. elba_document_link на новый документ.
 6. Письмо со ссылкой — только черновиком, сам не отправляй. Адрес — из elba_get_contractor
    (elba_find_contractor контактов не отдаёт)."""

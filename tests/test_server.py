@@ -562,6 +562,51 @@ def test_create_upd(env):
     assert body["status"] == "status2" and body["warehouseItems"][0]["productType"] == "product"
 
 
+@pytest.mark.parametrize("kind", ["act", "upd"])
+def test_create_closing_doc_linked_to_bill(env, kind):
+    """bill_id: свои позиции, но документ отмечен у счёта — с защитами elba_act_from_bill."""
+    s, f, tmp = env
+    fn = {"act": s.elba_create_act, "upd": s.elba_create_upd}[kind]
+    s.elba_create_bill("C1", ITEM)
+    f.bills["B1"]["bankAccountId"] = "ACC2"
+    other = [{"name": "Этап 1", "price": 15000}]
+    a = fn("C1", other, bill_id=" B1 ")
+    body = f.posts[-1][1]
+    assert a == {"id": "D1", "basedOnBill": "101"} and body["warehouseItems"][0]["price"] == 15000
+    assert (body["reasonName"], body["reasonNumber"], body["reasonDate"]) == ("Счёт", "101", TODAY)
+    assert body["bankAccountId"] == "ACC2"
+    assert journal(tmp)["bills"]["B1"][kind] == "D1"
+    assert s.elba_report()["total"]["with" + kind.capitalize()] == 1
+    with pytest.raises(s.ElbaError, match="уже создан"):
+        fn("C1", other, bill_id="B1")
+    assert len(f.posts) == 1
+    # явные основание и банковский счёт важнее взятых из счёта
+    fn("C1", other, bill_id="B1", allow_duplicate=True, reason_name="Договор", reason_number="7", bank_account_id="ACC3")
+    body = f.posts[-1][1]
+    assert (body["reasonName"], body["reasonNumber"], body["bankAccountId"]) == ("Договор", "7", "ACC3")
+    assert "reasonDate" not in body
+
+
+@pytest.mark.parametrize("kind", ["act", "upd"])
+def test_create_closing_doc_rejects_wrong_bill(env, kind):
+    s, f, tmp = env
+    fn = {"act": s.elba_create_act, "upd": s.elba_create_upd}[kind]
+    s.elba_create_bill("C1", ITEM)
+    with pytest.raises(s.ElbaError, match="другой контрагент"):
+        fn("C2", ITEM, bill_id="B1")
+    with pytest.raises(s.ElbaError, match="без НДС"):
+        fn("C1", ITEM, with_nds=True, nds_rate="nds5", bill_id="B1")
+    f.bills["B1"]["status"] = "rejected"
+    with pytest.raises(s.ElbaError, match="отменён"):
+        fn("C1", ITEM, bill_id="B1")
+    s.elba_create_bill("C3", ITEM, with_nds=True, nds_rate="nds5")
+    with pytest.raises(s.ElbaError, match="с НДС"):
+        fn("C3", ITEM, bill_id="B2")
+    assert f.posts == [] and not any(e.get(kind) for e in journal(tmp)["bills"].values())
+    fn("C1", ITEM)  # без bill_id — как раньше: журнал не трогается
+    assert len(f.posts) == 1 and not any(e.get(kind) for e in journal(tmp)["bills"].values())
+
+
 # --- оплаты ---
 
 def test_payment_news(env):
