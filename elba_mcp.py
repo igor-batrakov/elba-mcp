@@ -1191,7 +1191,9 @@ def elba_create_act(
     номер и дату основания без reason_name Эльба не принимает.
     bank_account_id — как в elba_create_bill. template_id — шаблон акта из elba_templates.
     placeholders — значения тегов шаблона (дефолты из ELBA_PLACEHOLDERS; незаполненный или лишний тег — ошибка).
-    Акт по выставленному счёту проще сделать elba_act_from_bill."""
+    Акт по выставленному счёту проще сделать elba_act_from_bill.
+    Банк заказчика в акте остаётся пустым, даже если счёт есть в карточке клиента: API его не принимает. Нужен —
+    владелец открывает акт в Эльбе («Редактировать» → «Сохранить») до отправки клиенту и проверяет, что банк появился."""
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
     sums = _sums_with_nds(with_nds, sums_with_nds)
     act_date = _iso_date(act_date, "act_date")
@@ -1286,7 +1288,8 @@ def elba_act_from_bill(
 ) -> dict:
     """Акт по выставленному счёту: позиции, клиент и банковский счёт берутся из счёта, основание — «Счёт № от».
     act_date — ГГГГ-ММ-ДД, по умолчанию сегодня. placeholders — теги шаблона template_id (дефолты из ELBA_PLACEHOLDERS).
-    Второй акт по тому же счёту — только с allow_duplicate=true."""
+    Второй акт по тому же счёту — только с allow_duplicate=true.
+    Банк заказчика в акте остаётся пустым — см. elba_create_act."""
     act_date = _iso_date(act_date, "act_date")
     with _exclusive():
         bill, body = _from_bill(bill_id, "act", allow_duplicate)
