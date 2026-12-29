@@ -602,9 +602,42 @@ def test_create_closing_doc_rejects_wrong_bill(env, kind):
     s.elba_create_bill("C3", ITEM, with_nds=True, nds_rate="nds5")
     with pytest.raises(s.ElbaError, match="с НДС"):
         fn("C3", ITEM, bill_id="B2")
+    with pytest.raises(s.ElbaError, match="сверху цены"):
+        fn("C3", ITEM, with_nds=True, nds_rate="nds5", sums_with_nds=True, bill_id="B2")
+    with pytest.raises(s.ElbaError, match="nds20"):
+        fn("C3", ITEM, with_nds=True, nds_rate="nds20", bill_id="B2")
+    s.elba_create_bill("C4", ITEM, with_nds=True, nds_rate="nds20", sums_with_nds=True)
+    with pytest.raises(s.ElbaError, match="в том числе"):
+        fn("C4", ITEM, with_nds=True, nds_rate="nds20", bill_id="B3")
+    for empty in ("", "  "):
+        with pytest.raises(s.ElbaError, match="bill_id"):
+            fn("C1", ITEM, bill_id=empty)
     assert f.posts == [] and not any(e.get(kind) for e in journal(tmp)["bills"].values())
+    fn("C4", ITEM, with_nds=True, nds_rate="nds20", sums_with_nds=True, bill_id="B3")
+    assert journal(tmp)["bills"]["B3"][kind] == "D1"
+    f.posts.clear()
+    s.elba_untrack_bill("B3", force=True)
     fn("C1", ITEM)  # без bill_id — как раньше: журнал не трогается
     assert len(f.posts) == 1 and not any(e.get(kind) for e in journal(tmp)["bills"].values())
+
+
+@pytest.mark.parametrize("kind", ["act", "upd"])
+def test_closing_doc_duplicate_by_real_id_and_archive(env, monkeypatch, kind):
+    """Дубль ищется по id из ответа Эльбы и в архиве убранных счетов: иначе id первого документа затёрся бы."""
+    s, f, _ = env
+    create = {"act": s.elba_create_act, "upd": s.elba_create_upd}[kind]
+    from_bill = {"act": s.elba_act_from_bill, "upd": s.elba_upd_from_bill}[kind]
+    s.elba_create_bill("C1", ITEM)
+    create("C1", ITEM, bill_id="B1")
+    api = s._request
+    monkeypatch.setattr(s, "_request", lambda m, p, *a, **k: api(m, p.replace("/bills/b1", "/bills/B1"), *a, **k))
+    for step in ("регистр", "архив"):
+        for call in (lambda: create("C1", ITEM, bill_id="b1"), lambda: from_bill("b1")):
+            with pytest.raises(s.ElbaError, match="уже создан"):
+                call()
+        if step == "регистр":
+            s.elba_untrack_bill("B1", force=True)
+    assert len(f.posts) == 1
 
 
 # --- оплаты ---

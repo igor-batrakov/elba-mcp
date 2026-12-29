@@ -44,7 +44,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import StrictFloat, StrictInt  # pydantic — основа mcp SDK, отдельной зависимостью не объявлен
 
-__version__ = "0.1.5"  # единственное место версии: pyproject.toml читает её отсюда
+__version__ = "0.1.6"  # единственное место версии: pyproject.toml читает её отсюда
 
 BASE = "https://elba-api.kontur.ru/v1"
 HERE = Path(__file__).resolve().parent
@@ -1195,7 +1195,7 @@ def elba_create_act(
     placeholders — значения тегов шаблона (дефолты из ELBA_PLACEHOLDERS; незаполненный или лишний тег — ошибка).
     Акт с теми же позициями, что в счёте, — elba_act_from_bill. Позиции другие — передайте bill_id (id счёта): акт
     отметится у счёта в журнале (его видит elba_report), основание «Счёт № от» и банковский счёт возьмутся из счёта,
-    если не заданы; клиент и НДС должны совпадать со счётом. Второй акт по тому же счёту — allow_duplicate=true.
+    если не заданы; клиент, ставка и способ начисления НДС — как в счёте. Второй акт по тому же счёту — allow_duplicate=true.
     Банк заказчика в акте остаётся пустым, даже если счёт есть в карточке клиента: API его не принимает. Нужен —
     владелец открывает акт в Эльбе («Редактировать» → «Сохранить») до отправки клиенту и проверяет, что банк появился."""
     rows = _items(items, with_nds=with_nds, nds_rate=nds_rate)
@@ -1225,10 +1225,12 @@ def _post_closing(kind: str, path: str, body: dict, with_nds: bool, bank_account
                   bill_id: str | None, allow_duplicate: bool) -> dict:
     """Создать акт или УПД со своими позициями; с bill_id — ещё и отметить его у счёта в журнале."""
     org = _org()
-    bill_id = (bill_id or "").strip()
-    if not bill_id:
+    if bill_id is None:
         body["bankAccountId"] = _bank_account(org, bank_account_id)
         return _request("POST", f"/organizations/{org}/{path}", {k: v for k, v in body.items() if v is not None})[1]
+    bill_id = bill_id.strip()
+    if not bill_id:  # потерянный id не должен молча дать документ без сверки со счётом
+        raise ElbaError("bill_id пустой — укажите id счёта или не передавайте bill_id вовсе")
     with _exclusive():
         bill = _closing_bill(bill_id, kind, allow_duplicate)
         name = bill.get("number") or bill_id
@@ -1237,6 +1239,15 @@ def _post_closing(kind: str, path: str, body: dict, with_nds: bool, bank_account
         if bool(bill.get("withNDS")) != with_nds:
             raise ElbaError(f"счёт {name} {'с НДС' if bill.get('withNDS') else 'без НДС'}, а документ — наоборот: "
                             "проверьте with_nds")
+        if with_nds:
+            if bool(bill.get("sumsWithNds")) != bool(body["sumsWithNDS"]):
+                raise ElbaError(f"в счёте {name} НДС {'в том числе' if bill.get('sumsWithNds') else 'сверху цены'}, "
+                                "а в документе — наоборот: проверьте sums_with_nds")
+            rates = {i.get("ndsRate") for i in bill.get("warehouseItems") or []}
+            extra = {i["ndsRate"] for i in body["warehouseItems"]} - rates
+            if extra and None not in rates:  # ставку Эльба может не вернуть — тогда сверять не с чем
+                raise ElbaError(f"ставок {', '.join(sorted(extra))} нет в счёте {name} (там {', '.join(sorted(rates))}) — "
+                                "проверьте nds_rate")
         body["bankAccountId"] = _bank_account(org, bank_account_id or bill.get("bankAccountId"))
         if not body["reasonName"]:
             body.update(_bill_reason(bill))
@@ -1249,12 +1260,12 @@ def _bill_reason(bill: dict) -> dict:
 
 def _closing_bill(bill_id: str, kind: str, allow_duplicate: bool) -> dict:
     """Счёт, по которому можно сделать акт или УПД: не закрыт таким же документом, не отменён, с контрагентом."""
-    entry = _tracked(bill_id)
-    if entry and entry.get(kind) and not allow_duplicate:
+    bill = _request("GET", f"/organizations/{_org()}/bills/{bill_id}")[1]
+    with _journal(write=False) as j:  # id — из ответа Эльбы: им же помечается журнал; архив — _track вернёт запись из него
+        entry = j["bills"].get(bill["id"]) or (j.get("untracked") or {}).get(bill["id"])
+    if isinstance(entry, dict) and entry.get(kind) and not allow_duplicate:
         raise ElbaError(f"по счёту {entry.get('number')} уже создан документ {entry[kind]}. "
                         "Если нужен второй — allow_duplicate=true")
-    org = _org()
-    bill = _request("GET", f"/organizations/{org}/bills/{bill_id}")[1]
     if bill.get("status") == "rejected":
         raise ElbaError(f"счёт {bill.get('number') or bill_id} отменён — закрывающий документ по нему не создаётся")
     if not bill.get("contractorId"):
